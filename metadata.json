@@ -1,0 +1,8 @@
+{
+  "name": "BenchGym",
+  "description": "An all-in-one interactive reinforcement learning training, evaluation, stress-testing, and policy comparison gym.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

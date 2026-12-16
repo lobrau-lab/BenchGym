@@ -1,0 +1,623 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createAgent, deserializeAgent, GridHeatmapCell, RLAgent } from './engine/agents';
+import {
+  ALGO_CATALOG,
+  createEnvironment,
+  DEFAULT_GRID_LAYOUT,
+  DEFAULT_HYPERPARAMS,
+  DEFAULT_PERTURBATIONS,
+  ENV_CATALOG,
+  GymEnvironment,
+} from './engine/environments';
+import { loadCheckpoints, saveCheckpoints } from './engine/storage';
+import {
+  AlgoId,
+  Checkpoint,
+  EnvFrameState,
+  EnvId,
+  EnvPerturbations,
+  EpisodeMetric,
+  FullEvalReport,
+  GridLayout,
+  Hyperparams,
+} from './engine/types';
+import { ArenaView } from './views/ArenaView';
+import { CheckpointsView } from './views/CheckpointsView';
+import { EvaluateView } from './views/EvaluateView';
+import { TrainSpeed, TrainView } from './views/TrainView';
+
+type WorkspaceTab = 'train' | 'evaluate' | 'arena' | 'checkpoints';
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('train');
+
+  // Active training session configuration
+  const [envId, setEnvId] = useState<EnvId>('cartpole');
+  const [algoId, setAlgoId] = useState<AlgoId>('neuroevo');
+  const [hyperparams, setHyperparams] = useState<Hyperparams>({ ...DEFAULT_HYPERPARAMS });
+  const [perturbations, setPerturbations] = useState<EnvPerturbations>({ ...DEFAULT_PERTURBATIONS });
+  const [gridLayout, setGridLayout] = useState<GridLayout>({ ...DEFAULT_GRID_LAYOUT });
+
+  // Live training runtime state
+  const [isTraining, setIsTraining] = useState(false);
+  const [speed, setSpeed] = useState<TrainSpeed>('5x');
+  const [manualMode, setManualMode] = useState(false);
+  const [metrics, setMetrics] = useState<EpisodeMetric[]>([]);
+  const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
+
+  // Persistent checkpoints & evaluation state
+  const [checkpoints, setCheckpoints] = useState<Checkpoint[]>(() => loadCheckpoints());
+  const [evalTargetId, setEvalTargetId] = useState<string>('live-session');
+  const [evalReport, setEvalReport] = useState<FullEvalReport | null>(null);
+
+  // Mutable engine refs for zero-lag animation & batch training
+  const envRef = useRef<GymEnvironment>(createEnvironment('cartpole', DEFAULT_GRID_LAYOUT));
+  const agentRef = useRef<RLAgent>(createAgent('neuroevo', 'cartpole', DEFAULT_HYPERPARAMS));
+  const obsRef = useRef<number[]>([]);
+  const epCountRef = useRef(0);
+  const epLossAccRef = useRef(0);
+  const epStepsRef = useRef(0);
+  const epRewardRef = useRef(0);
+  const recentWindowRef = useRef<number[]>([]);
+  const [frame, setFrame] = useState<EnvFrameState>(() => {
+    const init = envRef.current.reset(DEFAULT_HYPERPARAMS.seed, DEFAULT_PERTURBATIONS);
+    obsRef.current = init.obs;
+    agentRef.current.startEpisode(DEFAULT_HYPERPARAMS.seed);
+    return init.frame;
+  });
+  const [gridHeatmap, setGridHeatmap] = useState<Record<string, GridHeatmapCell> | undefined>(
+    undefined
+  );
+
+  // Sync checkpoints to localStorage whenever modified
+  useEffect(() => {
+    saveCheckpoints(checkpoints);
+  }, [checkpoints]);
+
+  const refreshHeatmap = useCallback((layout: GridLayout) => {
+    if (agentRef.current.getGridValueMap) {
+      setGridHeatmap(agentRef.current.getGridValueMap(layout));
+    } else {
+      setGridHeatmap(undefined);
+    }
+  }, []);
+
+  const rebuildSession = useCallback(
+    (
+      nextEnvId: EnvId,
+      nextAlgoId: AlgoId,
+      nextHp: Hyperparams,
+      nextPert: EnvPerturbations,
+      nextGrid: GridLayout,
+      existingAgent?: RLAgent,
+      existingMetrics?: EpisodeMetric[]
+    ) => {
+      setIsTraining(false);
+      setManualMode(false);
+      const env = createEnvironment(nextEnvId, nextGrid);
+      const agent = existingAgent || createAgent(nextAlgoId, nextEnvId, nextHp, nextGrid);
+      envRef.current = env;
+      agentRef.current = agent;
+
+      const restoredMetrics = existingMetrics ? [...existingMetrics] : [];
+      epCountRef.current =
+        restoredMetrics.length > 0 ? restoredMetrics[restoredMetrics.length - 1].episode : 0;
+      recentWindowRef.current = restoredMetrics.slice(-10).map((m) => m.reward);
+      epLossAccRef.current = 0;
+      epStepsRef.current = 0;
+      epRewardRef.current = 0;
+
+      const seed = nextHp.seed + epCountRef.current * 17;
+      const init = env.reset(seed, nextPert);
+      obsRef.current = init.obs;
+      agent.startEpisode(seed);
+
+      setMetrics(restoredMetrics);
+      setFrame(init.frame);
+      if (nextEnvId === 'gridworld' && agent.getGridValueMap) {
+        setGridHeatmap(agent.getGridValueMap(nextGrid));
+      } else {
+        setGridHeatmap(undefined);
+      }
+    },
+    []
+  );
+
+  const finalizeEpisode = useCallback(
+    (solved: boolean, lastFrame: EnvFrameState): EpisodeMetric => {
+      epCountRef.current += 1;
+      const totalReward = epRewardRef.current;
+      const steps = epStepsRef.current;
+      const endLoss = agentRef.current.endEpisode(totalReward);
+      const lossOrError = endLoss || epLossAccRef.current / Math.max(1, steps);
+
+      recentWindowRef.current.push(totalReward);
+      if (recentWindowRef.current.length > 10) recentWindowRef.current.shift();
+      const ma =
+        recentWindowRef.current.reduce((a, b) => a + b, 0) / recentWindowRef.current.length;
+
+      const metric: EpisodeMetric = {
+        episode: epCountRef.current,
+        reward: totalReward,
+        movingAvg: ma,
+        steps,
+        epsilon: agentRef.current.getEpsilon(),
+        lossOrError,
+        solved,
+        regret: lastFrame.cumulativeRegret,
+      };
+
+      // Prepare next episode
+      epLossAccRef.current = 0;
+      epStepsRef.current = 0;
+      epRewardRef.current = 0;
+      const nextSeed = hyperparams.seed + epCountRef.current * 17;
+      const resetRes = envRef.current.reset(nextSeed, perturbations);
+      obsRef.current = resetRes.obs;
+      agentRef.current.startEpisode(nextSeed);
+
+      return metric;
+    },
+    [hyperparams.seed, perturbations]
+  );
+
+  const runSingleEpisodeSync = useCallback((): {
+    metric: EpisodeMetric;
+    finalFrame: EnvFrameState;
+  } => {
+    const maxSteps = ENV_CATALOG[envId].maxSteps;
+    let lastFrame = envRef.current.getFrame();
+    let solved = false;
+    for (let i = 0; i < maxSteps; i++) {
+      const action = agentRef.current.selectAction(obsRef.current, false);
+      const res = envRef.current.step(action);
+      const stepErr = agentRef.current.observeStep(
+        obsRef.current,
+        action,
+        res.reward,
+        res.obs,
+        res.done
+      );
+      obsRef.current = res.obs;
+      epLossAccRef.current += stepErr;
+      epStepsRef.current += 1;
+      epRewardRef.current += res.reward;
+      lastFrame = res.frame;
+      solved = res.solved;
+      if (res.done) break;
+    }
+    const metric = finalizeEpisode(solved, lastFrame);
+    return { metric, finalFrame: lastFrame };
+  }, [envId, finalizeEpisode]);
+
+  // Live training loop
+  useEffect(() => {
+    if (!isTraining || manualMode) return;
+
+    const intervalMs = speed === '1x' ? 42 : speed === '5x' ? 28 : 24;
+    const timer = window.setInterval(() => {
+      const newMetrics: EpisodeMetric[] = [];
+      let displayFrame = envRef.current.getFrame();
+
+      if (speed === '1x' || speed === '5x') {
+        const stepsPerTick = speed === '1x' ? 1 : 5;
+        for (let s = 0; s < stepsPerTick; s++) {
+          const action = agentRef.current.selectAction(obsRef.current, false);
+          const res = envRef.current.step(action);
+          const stepErr = agentRef.current.observeStep(
+            obsRef.current,
+            action,
+            res.reward,
+            res.obs,
+            res.done
+          );
+          obsRef.current = res.obs;
+          epLossAccRef.current += stepErr;
+          epStepsRef.current += 1;
+          epRewardRef.current += res.reward;
+          displayFrame = res.frame;
+          if (res.done) {
+            newMetrics.push(finalizeEpisode(res.solved, res.frame));
+            break;
+          }
+        }
+      } else {
+        const epsPerTick = speed === '25x' ? 1 : 8;
+        for (let e = 0; e < epsPerTick; e++) {
+          const { metric, finalFrame } = runSingleEpisodeSync();
+          newMetrics.push(metric);
+          displayFrame = finalFrame;
+        }
+      }
+
+      setFrame(displayFrame);
+      if (newMetrics.length > 0) {
+        setMetrics((prev) => [...prev, ...newMetrics].slice(-250));
+        if (envId === 'gridworld') {
+          refreshHeatmap(gridLayout);
+        }
+      }
+    }, intervalMs);
+
+    return () => window.clearInterval(timer);
+  }, [
+    isTraining,
+    manualMode,
+    speed,
+    envId,
+    gridLayout,
+    finalizeEpisode,
+    runSingleEpisodeSync,
+    refreshHeatmap,
+  ]);
+
+  // Manual action step handler
+  const handleManualAction = useCallback(
+    (action: number) => {
+      const res = envRef.current.step(action);
+      obsRef.current = res.obs;
+      setFrame(res.frame);
+      if (res.done) {
+        window.setTimeout(() => {
+          const nextSeed = hyperparams.seed + Math.floor(Math.random() * 10000);
+          const resetRes = envRef.current.reset(nextSeed, perturbations);
+          obsRef.current = resetRes.obs;
+          setFrame(resetRes.frame);
+        }, 550);
+      }
+    },
+    [hyperparams.seed, perturbations]
+  );
+
+  // Keyboard bindings when manual control is active
+  useEffect(() => {
+    if (!manualMode || activeTab !== 'train') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+      if (envId === 'cartpole') {
+        if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') {
+          e.preventDefault();
+          handleManualAction(0);
+        } else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') {
+          e.preventDefault();
+          handleManualAction(1);
+        }
+      } else if (envId === 'gridworld') {
+        if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') {
+          e.preventDefault();
+          handleManualAction(0);
+        } else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') {
+          e.preventDefault();
+          handleManualAction(1);
+        } else if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') {
+          e.preventDefault();
+          handleManualAction(2);
+        } else if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') {
+          e.preventDefault();
+          handleManualAction(3);
+        }
+      } else if (envId === 'lander') {
+        if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') {
+          e.preventDefault();
+          handleManualAction(2);
+        } else if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') {
+          e.preventDefault();
+          handleManualAction(1);
+        } else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') {
+          e.preventDefault();
+          handleManualAction(3);
+        } else if (e.key === ' ' || e.key === 'ArrowDown') {
+          e.preventDefault();
+          handleManualAction(0);
+        }
+      } else if (envId === 'bandit') {
+        const num = parseInt(e.key, 10);
+        if (num >= 1 && num <= 8) {
+          e.preventDefault();
+          handleManualAction(num - 1);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [manualMode, activeTab, envId, handleManualAction]);
+
+  // Handlers
+  const handleSelectEnv = (nextEnv: EnvId) => {
+    const nextAlgo = ENV_CATALOG[nextEnv].compatibleAlgos.includes(algoId)
+      ? algoId
+      : ENV_CATALOG[nextEnv].defaultAlgo;
+    setEnvId(nextEnv);
+    setAlgoId(nextAlgo);
+    rebuildSession(nextEnv, nextAlgo, hyperparams, perturbations, gridLayout);
+  };
+
+  const handleSelectAlgo = (nextAlgo: AlgoId) => {
+    setAlgoId(nextAlgo);
+    rebuildSession(envId, nextAlgo, hyperparams, perturbations, gridLayout);
+  };
+
+  const handleChangeHyperparams = (patch: Partial<Hyperparams>) => {
+    const next = { ...hyperparams, ...patch };
+    setHyperparams(next);
+    agentRef.current.updateHyperparams(next);
+  };
+
+  const handleChangePerturbations = (patch: Partial<EnvPerturbations>) => {
+    const next = { ...perturbations, ...patch };
+    setPerturbations(next);
+  };
+
+  const handleStepEpisode = () => {
+    const { metric, finalFrame } = runSingleEpisodeSync();
+    setFrame(finalFrame);
+    setMetrics((prev) => [...prev, metric].slice(-250));
+    if (envId === 'gridworld') refreshHeatmap(gridLayout);
+  };
+
+  const handleGridCellClick = (row: number, col: number) => {
+    if (envId !== 'gridworld') return;
+    if (
+      (row === gridLayout.start[0] && col === gridLayout.start[1]) ||
+      (row === gridLayout.goal[0] && col === gridLayout.goal[1])
+    ) {
+      return;
+    }
+    const key = `${row},${col}`;
+    const inWalls = gridLayout.walls.includes(key);
+    const inHazards = gridLayout.hazards.includes(key);
+
+    let nextWalls = gridLayout.walls.filter((k) => k !== key);
+    let nextHazards = gridLayout.hazards.filter((k) => k !== key);
+
+    if (!inWalls && !inHazards) {
+      nextWalls = [...nextWalls, key];
+    } else if (inWalls) {
+      nextHazards = [...nextHazards, key];
+    }
+
+    const nextLayout: GridLayout = {
+      ...gridLayout,
+      walls: nextWalls,
+      hazards: nextHazards,
+    };
+    setGridLayout(nextLayout);
+    if (envRef.current.setGridLayout) {
+      envRef.current.setGridLayout(nextLayout);
+      setFrame(envRef.current.getFrame());
+    }
+  };
+
+  const handleResetGridLayout = () => {
+    const next = { ...DEFAULT_GRID_LAYOUT };
+    setGridLayout(next);
+    if (envRef.current.setGridLayout) {
+      envRef.current.setGridLayout(next);
+      setFrame(envRef.current.getFrame());
+    }
+  };
+
+  const buildLiveCheckpointSnapshot = useCallback(
+    (id = 'live-session', customName?: string): Checkpoint => {
+      const epCount = metrics.length > 0 ? metrics[metrics.length - 1].episode : 0;
+      const ma = metrics.length > 0 ? metrics[metrics.length - 1].movingAvg : 0;
+      const best = metrics.length > 0 ? Math.max(...metrics.map((m) => m.reward)) : 0;
+      const recent20 = metrics.slice(-20);
+      const sr =
+        recent20.length > 0
+          ? (recent20.filter((m) => m.solved).length / recent20.length) * 100
+          : 0;
+      return {
+        id,
+        name:
+          customName ||
+          `Live Session (${ENV_CATALOG[envId].shortName} · ${ALGO_CATALOG[algoId].shortName})`,
+        envId,
+        algoId,
+        createdAt: new Date().toISOString(),
+        episodesTrained: epCount,
+        movingAvgReward: ma,
+        bestReward: best,
+        solveRate: sr,
+        hyperparams: { ...hyperparams },
+        serializedAgent: agentRef.current.serialize(),
+        recentMetrics: metrics.slice(-120),
+        gridLayout: envId === 'gridworld' ? gridLayout : undefined,
+      };
+    },
+    [envId, algoId, hyperparams, metrics, gridLayout]
+  );
+
+  const activeLiveCheckpoint = useMemo(
+    () => buildLiveCheckpointSnapshot('live-session'),
+    [buildLiveCheckpointSnapshot]
+  );
+
+  const handleSaveCheckpoint = (customName?: string) => {
+    const epCount = metrics.length > 0 ? metrics[metrics.length - 1].episode : 0;
+    const defaultName = `${ENV_CATALOG[envId].shortName} ${ALGO_CATALOG[algoId].shortName} Ep ${epCount}`;
+    const snap = buildLiveCheckpointSnapshot(`cp-${Date.now()}`, customName || defaultName);
+    setCheckpoints((prev) => [snap, ...prev]);
+    setSaveFeedback(`Saved "${snap.name}"`);
+    window.setTimeout(() => setSaveFeedback(null), 2600);
+  };
+
+  const handleLoadCheckpoint = (cp: Checkpoint) => {
+    const layout = cp.gridLayout || DEFAULT_GRID_LAYOUT;
+    const agent = deserializeAgent(cp.serializedAgent, cp.hyperparams, layout);
+    setEnvId(cp.envId);
+    setAlgoId(cp.algoId);
+    setHyperparams({ ...cp.hyperparams });
+    if (cp.gridLayout) setGridLayout(cp.gridLayout);
+    rebuildSession(cp.envId, cp.algoId, cp.hyperparams, perturbations, layout, agent, cp.recentMetrics);
+    setActiveTab('train');
+  };
+
+  const handleEvaluateCheckpoint = (cp: Checkpoint) => {
+    setEvalTargetId(cp.id);
+    setEvalReport(null);
+    setActiveTab('evaluate');
+  };
+
+  const handleApplySweepWinner = (
+    nextEnvId: EnvId,
+    nextAlgoId: AlgoId,
+    patch: Partial<Hyperparams>
+  ) => {
+    const nextHp = { ...hyperparams, ...patch };
+    setEnvId(nextEnvId);
+    setAlgoId(nextAlgoId);
+    setHyperparams(nextHp);
+    rebuildSession(nextEnvId, nextAlgoId, nextHp, perturbations, gridLayout);
+    setActiveTab('train');
+  };
+
+  // Top-bar single primary action adapts cleanly to current workspace
+  const handleTopBarAction = () => {
+    if (activeTab === 'train') {
+      if (manualMode) setManualMode(false);
+      setIsTraining((t) => !t);
+    } else {
+      setActiveTab('train');
+      setManualMode(false);
+      setIsTraining(true);
+    }
+  };
+
+  const navItems: { id: WorkspaceTab; label: string }[] = [
+    { id: 'train', label: 'Train' },
+    { id: 'evaluate', label: 'Evaluate' },
+    { id: 'arena', label: 'Arena' },
+    { id: 'checkpoints', label: 'Checkpoints' },
+  ];
+
+  return (
+    <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col">
+      {/* Strict 1-Row, 3-Zone Top Bar Contract */}
+      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white">
+        <div className="mx-auto flex h-14 max-w-[1440px] items-center justify-between gap-8 px-4 lg:px-6">
+          {/* Zone 1: Single-element brand wordmark */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('train')}
+            className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+          >
+            BenchGym
+          </button>
+
+          {/* Zone 2: 4 concise single-line text nav links */}
+          <nav className="flex items-center gap-6 overflow-x-auto" aria-label="Primary workspaces">
+            {navItems.map((item) => {
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`relative py-4 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    active ? 'text-slate-900' : 'text-slate-500 hover:text-slate-900'
+                  }`}
+                >
+                  {item.label}
+                  {active && (
+                    <span className="absolute right-0 bottom-0 left-0 h-0.5 bg-blue-600" />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Zone 3: 1 primary CTA button */}
+          <div className="shrink-0">
+            <button
+              type="button"
+              onClick={handleTopBarAction}
+              className={`rounded-md px-4 py-2 text-xs font-medium text-white transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'train' && isTraining
+                  ? 'bg-amber-600 hover:bg-amber-700'
+                  : 'bg-blue-600 hover:bg-blue-700'
+              }`}
+            >
+              {activeTab === 'train' && isTraining ? 'Pause Training' : 'Start Training'}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Active Workspace Viewport */}
+      <div className="flex-1">
+        {activeTab === 'train' && (
+          <TrainView
+            envId={envId}
+            algoId={algoId}
+            hyperparams={hyperparams}
+            perturbations={perturbations}
+            isTraining={isTraining}
+            speed={speed}
+            manualMode={manualMode}
+            frame={frame}
+            metrics={metrics}
+            gridHeatmap={gridHeatmap}
+            onSelectEnv={handleSelectEnv}
+            onSelectAlgo={handleSelectAlgo}
+            onChangeHyperparams={handleChangeHyperparams}
+            onChangePerturbations={handleChangePerturbations}
+            onChangeSpeed={setSpeed}
+            onToggleManualMode={() => {
+              setIsTraining(false);
+              setManualMode((m) => !m);
+            }}
+            onManualAction={handleManualAction}
+            onStepEpisode={handleStepEpisode}
+            onResetAgent={() =>
+              rebuildSession(envId, algoId, hyperparams, perturbations, gridLayout)
+            }
+            onResetGridLayout={handleResetGridLayout}
+            onGridCellClick={handleGridCellClick}
+            onSaveCheckpoint={handleSaveCheckpoint}
+            saveFeedback={saveFeedback}
+          />
+        )}
+
+        {activeTab === 'evaluate' && (
+          <EvaluateView
+            checkpoints={checkpoints}
+            activeLiveCheckpoint={activeLiveCheckpoint}
+            selectedTargetId={evalTargetId}
+            onSelectTargetId={(id) => {
+              setEvalTargetId(id);
+              setEvalReport(null);
+            }}
+            report={evalReport}
+            onReportGenerated={setEvalReport}
+          />
+        )}
+
+        {activeTab === 'arena' && (
+          <ArenaView
+            checkpoints={checkpoints}
+            activeLiveCheckpoint={activeLiveCheckpoint}
+            onApplySweepWinner={handleApplySweepWinner}
+          />
+        )}
+
+        {activeTab === 'checkpoints' && (
+          <CheckpointsView
+            checkpoints={checkpoints}
+            onLoadCheckpoint={handleLoadCheckpoint}
+            onEvaluateCheckpoint={handleEvaluateCheckpoint}
+            onDeleteCheckpoint={(id) =>
+              setCheckpoints((prev) => prev.filter((cp) => cp.id !== id))
+            }
+            onImportCheckpoint={(cp) => setCheckpoints((prev) => [cp, ...prev])}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
