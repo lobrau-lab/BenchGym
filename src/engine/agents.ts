@@ -1,6 +1,13 @@
 import { DEFAULT_GRID_LAYOUT, ENV_CATALOG } from './environments';
 import { SeededRNG } from './rng';
-import { AlgoId, EnvId, GridLayout, Hyperparams, SerializedAgent } from './types';
+import {
+  AgentDiagnostics,
+  AlgoId,
+  EnvId,
+  GridLayout,
+  Hyperparams,
+  SerializedAgent,
+} from './types';
 
 export interface GridHeatmapCell {
   value: number;
@@ -19,12 +26,29 @@ export interface RLAgent {
     reward: number,
     nextObs: number[],
     done: boolean
-  ): number; // returns step loss or TD error magnitude
-  endEpisode(totalReward: number): number; // returns episode loss/metric
+  ): number;
+  endEpisode(totalReward: number): number;
   updateHyperparams(hp: Hyperparams): void;
   serialize(): SerializedAgent;
   getGridValueMap?(layout: GridLayout): Record<string, GridHeatmapCell>;
-  getActionProbs?(obs: number[]): number[];
+  getDiagnostics(obs: number[]): AgentDiagnostics;
+}
+
+function getObsDim(envId: EnvId): number {
+  switch (envId) {
+    case 'cartpole':
+      return 4;
+    case 'gridworld':
+      return 6;
+    case 'lander':
+      return 6;
+    case 'mountaincar':
+      return 3;
+    case 'pendulum':
+      return 3;
+    case 'bandit':
+      return 8;
+  }
 }
 
 function discretizeObs(envId: EnvId, obs: number[]): string {
@@ -48,6 +72,17 @@ function discretizeObs(envId: EnvId, obs: number[]): string {
     const ang = Math.max(-2, Math.min(2, Math.round(obs[4] * 3.5)));
     return `${dx}|${y}|${vx}|${vy}|${ang}`;
   }
+  if (envId === 'mountaincar') {
+    const p = Math.max(-6, Math.min(6, Math.round(obs[0] * 6)));
+    const v = Math.max(-5, Math.min(5, Math.round(obs[1] * 5)));
+    return `${p}|${v}`;
+  }
+  if (envId === 'pendulum') {
+    const ca = Math.max(-4, Math.min(4, Math.round(obs[0] * 4)));
+    const sa = Math.max(-4, Math.min(4, Math.round(obs[1] * 4)));
+    const om = Math.max(-4, Math.min(4, Math.round(obs[2] * 4)));
+    return `${ca}|${sa}|${om}`;
+  }
   return 'bandit';
 }
 
@@ -67,14 +102,472 @@ function argmax(arr: number[], rng: SeededRNG): number {
 }
 
 function softmax(logits: number[]): number[] {
+  if (logits.length === 0) return [];
   const maxL = Math.max(...logits);
   const exps = logits.map((v) => Math.exp(Math.max(-30, Math.min(30, v - maxL))));
   const sum = exps.reduce((a, b) => a + b, 0) || 1;
   return exps.map((e) => e / sum);
 }
 
+function clip(v: number, lim = 2.0): number {
+  return Math.max(-lim, Math.min(lim, v));
+}
+
 /**
- * 1. Tabular Q-Learning & SARSA Agent
+ * 1. Deep Q-Network (DQN) with Experience Replay & Target Network
+ */
+interface ReplayTransition {
+  obs: number[];
+  action: number;
+  reward: number;
+  nextObs: number[];
+  done: boolean;
+}
+
+interface QNetWeights {
+  w1: number[]; // hidden * inDim
+  b1: number[]; // hidden
+  w2: number[]; // outDim * hidden
+  b2: number[]; // outDim
+}
+
+export class DQNAgent implements RLAgent {
+  readonly algoId: AlgoId = 'dqn';
+  readonly envId: EnvId;
+  private inDim: number;
+  private hidden = 16;
+  private outDim: number;
+  private hp: Hyperparams;
+  private epsilon: number;
+  private rng: SeededRNG;
+
+  private online: QNetWeights;
+  private target: QNetWeights;
+  private buffer: ReplayTransition[] = [];
+  private bufferHead = 0;
+  private readonly bufferCap = 1200;
+  private totalUpdates = 0;
+  private epLossSum = 0;
+  private epLossCount = 0;
+
+  constructor(envId: EnvId, hp: Hyperparams) {
+    this.envId = envId;
+    this.inDim = getObsDim(envId);
+    this.outDim = ENV_CATALOG[envId].actionNames.length;
+    this.hp = { ...hp };
+    this.epsilon = hp.epsilon;
+    this.rng = new SeededRNG(hp.seed + 131);
+    this.online = this.initWeights();
+    this.target = this.cloneWeights(this.online);
+  }
+
+  private initWeights(): QNetWeights {
+    const s1 = Math.sqrt(1 / this.inDim);
+    const s2 = Math.sqrt(1 / this.hidden);
+    return {
+      w1: Array.from({ length: this.hidden * this.inDim }, () => this.rng.gaussian(0, s1)),
+      b1: new Array(this.hidden).fill(0),
+      w2: Array.from({ length: this.outDim * this.hidden }, () => this.rng.gaussian(0, s2)),
+      b2: new Array(this.outDim).fill(0),
+    };
+  }
+
+  private cloneWeights(w: QNetWeights): QNetWeights {
+    return { w1: [...w.w1], b1: [...w.b1], w2: [...w.w2], b2: [...w.b2] };
+  }
+
+  private forward(net: QNetWeights, obs: number[]): { h: number[]; q: number[] } {
+    const h = new Array<number>(this.hidden);
+    for (let j = 0; j < this.hidden; j++) {
+      let sum = net.b1[j];
+      const off = j * this.inDim;
+      for (let i = 0; i < this.inDim; i++) {
+        sum += net.w1[off + i] * (obs[i] ?? 0);
+      }
+      h[j] = Math.tanh(sum);
+    }
+    const q = new Array<number>(this.outDim);
+    for (let k = 0; k < this.outDim; k++) {
+      let sum = net.b2[k];
+      const off = k * this.hidden;
+      for (let j = 0; j < this.hidden; j++) {
+        sum += net.w2[off + j] * h[j];
+      }
+      q[k] = sum;
+    }
+    return { h, q };
+  }
+
+  getEpsilon(): number {
+    return this.epsilon;
+  }
+
+  updateHyperparams(hp: Hyperparams): void {
+    this.hp = { ...hp };
+  }
+
+  startEpisode(seed?: number): void {
+    if (seed !== undefined) this.rng = new SeededRNG(seed + 139);
+    this.epLossSum = 0;
+    this.epLossCount = 0;
+  }
+
+  selectAction(obs: number[], evalMode = false): number {
+    const eps = evalMode ? 0 : this.epsilon;
+    if (this.rng.next() < eps) {
+      return this.rng.int(0, this.outDim);
+    }
+    const { q } = this.forward(this.online, obs);
+    return argmax(q, this.rng);
+  }
+
+  observeStep(
+    obs: number[],
+    action: number,
+    reward: number,
+    nextObs: number[],
+    done: boolean
+  ): number {
+    const item: ReplayTransition = {
+      obs: [...obs],
+      action,
+      reward,
+      nextObs: [...nextObs],
+      done,
+    };
+    if (this.buffer.length < this.bufferCap) {
+      this.buffer.push(item);
+    } else {
+      this.buffer[this.bufferHead] = item;
+      this.bufferHead = (this.bufferHead + 1) % this.bufferCap;
+    }
+
+    const batchSize = Math.min(this.buffer.length, Math.max(8, this.hp.replayBatchSize || 16));
+    if (this.buffer.length < 16) return 0;
+
+    // Scale learning rate appropriately for neural network stability
+    const lr = Math.min(0.035, Math.max(0.002, this.hp.learningRate * 0.08)) / batchSize;
+
+    const dw1 = new Array<number>(this.online.w1.length).fill(0);
+    const db1 = new Array<number>(this.online.b1.length).fill(0);
+    const dw2 = new Array<number>(this.online.w2.length).fill(0);
+    const db2 = new Array<number>(this.online.b2.length).fill(0);
+
+    let batchLoss = 0;
+    for (let b = 0; b < batchSize; b++) {
+      const tr = this.buffer[this.rng.int(0, this.buffer.length)];
+      const { h, q } = this.forward(this.online, tr.obs);
+      const { q: nextQ } = this.forward(this.target, tr.nextObs);
+      const maxNextQ = Math.max(...nextQ);
+      const yTarget = tr.done ? tr.reward : tr.reward + this.hp.discountFactor * maxNextQ;
+      const tdErr = clip(yTarget - q[tr.action], 4.0);
+      batchLoss += Math.abs(tdErr);
+
+      // Output layer gradient for selected action
+      const outOff = tr.action * this.hidden;
+      db2[tr.action] += tdErr;
+      for (let j = 0; j < this.hidden; j++) {
+        dw2[outOff + j] += tdErr * h[j];
+        const dh = tdErr * this.online.w2[outOff + j] * (1 - h[j] * h[j]);
+        db1[j] += dh;
+        const inOff = j * this.inDim;
+        for (let i = 0; i < this.inDim; i++) {
+          dw1[inOff + i] += dh * (tr.obs[i] ?? 0);
+        }
+      }
+    }
+
+    // Apply clipped gradient step
+    for (let i = 0; i < this.online.w1.length; i++) {
+      this.online.w1[i] = clip(this.online.w1[i] + lr * dw1[i], 6);
+    }
+    for (let j = 0; j < this.online.b1.length; j++) {
+      this.online.b1[j] = clip(this.online.b1[j] + lr * db1[j], 6);
+    }
+    for (let i = 0; i < this.online.w2.length; i++) {
+      this.online.w2[i] = clip(this.online.w2[i] + lr * dw2[i], 6);
+    }
+    for (let k = 0; k < this.online.b2.length; k++) {
+      this.online.b2[k] = clip(this.online.b2[k] + lr * db2[k], 6);
+    }
+
+    this.totalUpdates += 1;
+    if (this.totalUpdates % 40 === 0) {
+      this.target = this.cloneWeights(this.online);
+    }
+
+    const avgLoss = batchLoss / batchSize;
+    this.epLossSum += avgLoss;
+    this.epLossCount += 1;
+    return avgLoss;
+  }
+
+  endEpisode(): number {
+    this.epsilon = Math.max(this.hp.minEpsilon, this.epsilon * this.hp.epsilonDecay);
+    return this.epLossCount > 0 ? this.epLossSum / this.epLossCount : 0;
+  }
+
+  getDiagnostics(obs: number[]): AgentDiagnostics {
+    const { q } = this.forward(this.online, obs);
+    const maxQ = Math.max(...q);
+    return {
+      actionProbs: softmax(q.map((v) => v * 1.5)),
+      qValues: q,
+      valueEstimate: maxQ,
+      bufferFillPct: (this.buffer.length / this.bufferCap) * 100,
+    };
+  }
+
+  getGridValueMap(layout: GridLayout): Record<string, GridHeatmapCell> {
+    const map: Record<string, GridHeatmapCell> = {};
+    for (let r = 0; r < layout.rows; r++) {
+      for (let c = 0; c < layout.cols; c++) {
+        const obs = [
+          r / (layout.rows - 1),
+          c / (layout.cols - 1),
+          (layout.goal[0] - r) / layout.rows,
+          (layout.goal[1] - c) / layout.cols,
+          0,
+          0,
+        ];
+        const { q } = this.forward(this.online, obs);
+        let bestA = 0;
+        for (let a = 1; a < q.length; a++) {
+          if (q[a] > q[bestA]) bestA = a;
+        }
+        map[`${r},${c}`] = { value: q[bestA], bestAction: bestA };
+      }
+    }
+    return map;
+  }
+
+  serialize(): SerializedAgent {
+    return {
+      algoId: this.algoId,
+      envId: this.envId,
+      state: {
+        epsilon: this.epsilon,
+        online: this.online,
+        target: this.target,
+      },
+    };
+  }
+
+  loadState(state: Record<string, unknown>): void {
+    if (typeof state.epsilon === 'number') this.epsilon = state.epsilon;
+    if (state.online && typeof state.online === 'object') {
+      this.online = JSON.parse(JSON.stringify(state.online)) as QNetWeights;
+    }
+    if (state.target && typeof state.target === 'object') {
+      this.target = JSON.parse(JSON.stringify(state.target)) as QNetWeights;
+    } else {
+      this.target = this.cloneWeights(this.online);
+    }
+  }
+}
+
+/**
+ * 2. Advantage Actor-Critic (A2C) Online Dual-Head Agent
+ */
+interface A2CWeights {
+  w1: number[]; // hidden * inDim
+  b1: number[]; // hidden
+  wActor: number[]; // outDim * hidden
+  bActor: number[]; // outDim
+  wCritic: number[]; // hidden
+  bCritic: number;
+}
+
+export class A2CAgent implements RLAgent {
+  readonly algoId: AlgoId = 'a2c';
+  readonly envId: EnvId;
+  private inDim: number;
+  private hidden = 16;
+  private outDim: number;
+  private hp: Hyperparams;
+  private rng: SeededRNG;
+  private net: A2CWeights;
+  private epAdvSum = 0;
+  private epSteps = 0;
+
+  constructor(envId: EnvId, hp: Hyperparams) {
+    this.envId = envId;
+    this.inDim = getObsDim(envId);
+    this.outDim = ENV_CATALOG[envId].actionNames.length;
+    this.hp = { ...hp };
+    this.rng = new SeededRNG(hp.seed + 227);
+    const s1 = Math.sqrt(1 / this.inDim);
+    const s2 = Math.sqrt(1 / this.hidden);
+    this.net = {
+      w1: Array.from({ length: this.hidden * this.inDim }, () => this.rng.gaussian(0, s1)),
+      b1: new Array(this.hidden).fill(0),
+      wActor: Array.from({ length: this.outDim * this.hidden }, () => this.rng.gaussian(0, s2 * 0.5)),
+      bActor: new Array(this.outDim).fill(0),
+      wCritic: Array.from({ length: this.hidden }, () => this.rng.gaussian(0, s2 * 0.5)),
+      bCritic: 0,
+    };
+  }
+
+  private forward(obs: number[]): { h: number[]; probs: number[]; value: number } {
+    const h = new Array<number>(this.hidden);
+    for (let j = 0; j < this.hidden; j++) {
+      let sum = this.net.b1[j];
+      const off = j * this.inDim;
+      for (let i = 0; i < this.inDim; i++) {
+        sum += this.net.w1[off + i] * (obs[i] ?? 0);
+      }
+      h[j] = Math.tanh(sum);
+    }
+
+    const logits = new Array<number>(this.outDim);
+    for (let k = 0; k < this.outDim; k++) {
+      let sum = this.net.bActor[k];
+      const off = k * this.hidden;
+      for (let j = 0; j < this.hidden; j++) {
+        sum += this.net.wActor[off + j] * h[j];
+      }
+      logits[k] = sum;
+    }
+
+    let value = this.net.bCritic;
+    for (let j = 0; j < this.hidden; j++) {
+      value += this.net.wCritic[j] * h[j];
+    }
+    return { h, probs: softmax(logits), value };
+  }
+
+  getEpsilon(): number {
+    return this.hp.entropyCoef ?? 0.02;
+  }
+
+  updateHyperparams(hp: Hyperparams): void {
+    this.hp = { ...hp };
+  }
+
+  startEpisode(seed?: number): void {
+    if (seed !== undefined) this.rng = new SeededRNG(seed + 233);
+    this.epAdvSum = 0;
+    this.epSteps = 0;
+  }
+
+  selectAction(obs: number[], evalMode = false): number {
+    const { probs } = this.forward(obs);
+    if (evalMode) return argmax(probs, this.rng);
+    const r = this.rng.next();
+    let acc = 0;
+    for (let i = 0; i < probs.length; i++) {
+      acc += probs[i];
+      if (r <= acc) return i;
+    }
+    return probs.length - 1;
+  }
+
+  observeStep(
+    obs: number[],
+    action: number,
+    reward: number,
+    nextObs: number[],
+    done: boolean
+  ): number {
+    const { h, probs, value } = this.forward(obs);
+    const { value: nextValue } = this.forward(nextObs);
+    const targetV = done ? reward : reward + this.hp.discountFactor * nextValue;
+    const adv = clip(targetV - value, 3.0);
+
+    const lrActor = Math.min(0.025, Math.max(0.001, this.hp.learningRate * 0.05));
+    const lrCritic = lrActor * 1.8;
+    const entCoef = this.hp.entropyCoef ?? 0.02;
+
+    const dh = new Array<number>(this.hidden).fill(0);
+
+    // Update critic head + accumulate shared hidden grad
+    this.net.bCritic = clip(this.net.bCritic + lrCritic * adv, 30);
+    for (let j = 0; j < this.hidden; j++) {
+      dh[j] += adv * this.net.wCritic[j] * 0.5;
+      this.net.wCritic[j] = clip(this.net.wCritic[j] + lrCritic * adv * h[j], 6);
+    }
+
+    // Update actor head with entropy regularization
+    const entropy = -probs.reduce((acc, p) => acc + (p > 1e-8 ? p * Math.log(p) : 0), 0);
+    for (let k = 0; k < this.outDim; k++) {
+      const gradLogit =
+        ((k === action ? 1 : 0) - probs[k]) * adv +
+        entCoef * probs[k] * (-Math.log(Math.max(1e-6, probs[k])) - entropy);
+      this.net.bActor[k] = clip(this.net.bActor[k] + lrActor * gradLogit, 6);
+      const off = k * this.hidden;
+      for (let j = 0; j < this.hidden; j++) {
+        dh[j] += gradLogit * this.net.wActor[off + j];
+        this.net.wActor[off + j] = clip(this.net.wActor[off + j] + lrActor * gradLogit * h[j], 6);
+      }
+    }
+
+    // Backprop into shared trunk
+    for (let j = 0; j < this.hidden; j++) {
+      const dj = clip(dh[j] * (1 - h[j] * h[j]), 2.0);
+      this.net.b1[j] = clip(this.net.b1[j] + lrActor * dj, 6);
+      const off = j * this.inDim;
+      for (let i = 0; i < this.inDim; i++) {
+        this.net.w1[off + i] = clip(this.net.w1[off + i] + lrActor * dj * (obs[i] ?? 0), 6);
+      }
+    }
+
+    this.epAdvSum += Math.abs(adv);
+    this.epSteps += 1;
+    return Math.abs(adv);
+  }
+
+  endEpisode(): number {
+    return this.epSteps > 0 ? this.epAdvSum / this.epSteps : 0;
+  }
+
+  getDiagnostics(obs: number[]): AgentDiagnostics {
+    const { probs, value } = this.forward(obs);
+    return {
+      actionProbs: probs,
+      valueEstimate: value,
+    };
+  }
+
+  getGridValueMap(layout: GridLayout): Record<string, GridHeatmapCell> {
+    const map: Record<string, GridHeatmapCell> = {};
+    for (let r = 0; r < layout.rows; r++) {
+      for (let c = 0; c < layout.cols; c++) {
+        const obs = [
+          r / (layout.rows - 1),
+          c / (layout.cols - 1),
+          (layout.goal[0] - r) / layout.rows,
+          (layout.goal[1] - c) / layout.cols,
+          0,
+          0,
+        ];
+        const { probs, value } = this.forward(obs);
+        let bestA = 0;
+        for (let a = 1; a < probs.length; a++) {
+          if (probs[a] > probs[bestA]) bestA = a;
+        }
+        map[`${r},${c}`] = { value, bestAction: bestA };
+      }
+    }
+    return map;
+  }
+
+  serialize(): SerializedAgent {
+    return {
+      algoId: this.algoId,
+      envId: this.envId,
+      state: { net: this.net },
+    };
+  }
+
+  loadState(state: Record<string, unknown>): void {
+    if (state.net && typeof state.net === 'object') {
+      this.net = JSON.parse(JSON.stringify(state.net)) as A2CWeights;
+    }
+  }
+}
+
+/**
+ * 3. Tabular Q-Learning & SARSA Agent
  */
 export class TabularTDAgent implements RLAgent {
   readonly algoId: AlgoId;
@@ -155,12 +648,20 @@ export class TabularTDAgent implements RLAgent {
     return argmax(q, this.rng);
   }
 
-  getActionProbs(obs: number[]): number[] {
+  getDiagnostics(obs: number[]): AgentDiagnostics {
     if (this.envId === 'bandit') {
-      return softmax(this.banditValues.map((v) => v * 5));
+      return {
+        actionProbs: softmax(this.banditValues.map((v) => v * 5)),
+        qValues: [...this.banditValues],
+        valueEstimate: Math.max(...this.banditValues),
+      };
     }
     const q = this.getQ(discretizeObs(this.envId, obs));
-    return softmax(q.map((v) => v * 2));
+    return {
+      actionProbs: softmax(q.map((v) => v * 2)),
+      qValues: [...q],
+      valueEstimate: Math.max(...q),
+    };
   }
 
   observeStep(
@@ -193,7 +694,6 @@ export class TabularTDAgent implements RLAgent {
       this.episodeTdSum += Math.abs(td);
       return Math.abs(td);
     } else {
-      // SARSA on-policy backup
       let tdError = 0;
       if (this.pendingTransition) {
         const prev = this.pendingTransition;
@@ -264,7 +764,7 @@ export class TabularTDAgent implements RLAgent {
 }
 
 /**
- * 2. REINFORCE Policy Gradient Agent (Linear + Nonlinear Basis Softmax Policy)
+ * 4. REINFORCE Policy Gradient Agent
  */
 export class ReinforceAgent implements RLAgent {
   readonly algoId: AlgoId = 'reinforce';
@@ -273,7 +773,7 @@ export class ReinforceAgent implements RLAgent {
   private featDim: number;
   private hp: Hyperparams;
   private rng: SeededRNG;
-  private weights: number[][]; // [actionCount][featDim]
+  private weights: number[][];
   private baseline = 0;
   private trajectory: { feat: number[]; action: number; probs: number[]; reward: number }[] = [];
   private banditPrefs: number[] = [];
@@ -293,9 +793,10 @@ export class ReinforceAgent implements RLAgent {
   }
 
   private computeFeatureDim(): number {
-    if (this.envId === 'gridworld') return 64; // one-hot 8x8 state
-    if (this.envId === 'cartpole') return 11; // bias + 4 linear + 4 squares + 2 cross terms
-    if (this.envId === 'lander') return 14; // bias + 6 linear + 6 squares + x*vx
+    if (this.envId === 'gridworld') return 64;
+    if (this.envId === 'cartpole') return 11;
+    if (this.envId === 'lander') return 14;
+    if (this.envId === 'mountaincar' || this.envId === 'pendulum') return 9;
     return 8;
   }
 
@@ -330,6 +831,10 @@ export class ReinforceAgent implements RLAgent {
         ang * om,
       ];
     }
+    if (this.envId === 'mountaincar' || this.envId === 'pendulum') {
+      const [a, b, c] = obs;
+      return [1, a, b, c, a * a, b * b, c * c, a * b, b * c];
+    }
     return obs;
   }
 
@@ -362,6 +867,13 @@ export class ReinforceAgent implements RLAgent {
       return sum;
     });
     return softmax(logits);
+  }
+
+  getDiagnostics(obs: number[]): AgentDiagnostics {
+    return {
+      actionProbs: this.getActionProbs(obs),
+      valueEstimate: this.baseline,
+    };
   }
 
   selectAction(obs: number[], evalMode = false): number {
@@ -401,7 +913,6 @@ export class ReinforceAgent implements RLAgent {
   endEpisode(totalReward: number): number {
     if (this.envId === 'bandit') {
       const probs = softmax(this.banditPrefs);
-      // Policy entropy
       return -probs.reduce((acc, p) => acc + (p > 1e-8 ? p * Math.log(p) : 0), 0);
     }
 
@@ -453,7 +964,6 @@ export class ReinforceAgent implements RLAgent {
         for (let a = 1; a < probs.length; a++) {
           if (probs[a] > probs[bestA]) bestA = a;
         }
-        // Confidence scaled to -1..10 range for consistent color mapping
         map[`${r},${c}`] = { value: (probs[bestA] - 0.25) * 12, bestAction: bestA };
       }
     }
@@ -482,13 +992,13 @@ export class ReinforceAgent implements RLAgent {
 }
 
 /**
- * 3. Neuroevolution (Evolution Strategies / Genetic 2-Layer MLP Policy)
+ * 5. Neuroevolution (Evolution Strategies / Genetic 2-Layer MLP Policy)
  */
 interface MLPGenome {
-  w1: number[]; // hidden * inDim
-  b1: number[]; // hidden
-  w2: number[]; // outDim * hidden
-  b2: number[]; // outDim
+  w1: number[];
+  b1: number[];
+  w2: number[];
+  b2: number[];
   fitness: number;
 }
 
@@ -509,7 +1019,7 @@ export class NeuroEvoAgent implements RLAgent {
 
   constructor(envId: EnvId, hp: Hyperparams) {
     this.envId = envId;
-    this.inDim = envId === 'cartpole' ? 4 : envId === 'lander' ? 6 : 8;
+    this.inDim = getObsDim(envId);
     this.outDim = ENV_CATALOG[envId].actionNames.length;
     this.hp = { ...hp };
     this.rng = new SeededRNG(hp.seed + 709);
@@ -580,13 +1090,16 @@ export class NeuroEvoAgent implements RLAgent {
     this.hp = { ...hp };
   }
 
-  startEpisode(): void {
-    // Active candidate index advances after endEpisode
-  }
+  startEpisode(): void {}
 
-  getActionProbs(obs: number[]): number[] {
+  getDiagnostics(obs: number[]): AgentDiagnostics {
     const g = this.champion.fitness > -Infinity ? this.champion : this.population[this.activeIdx];
-    return softmax(this.forward(g, obs));
+    const logits = this.forward(g, obs);
+    return {
+      actionProbs: softmax(logits),
+      qValues: logits,
+      valueEstimate: this.champion.fitness > -Infinity ? this.champion.fitness : undefined,
+    };
   }
 
   selectAction(obs: number[], evalMode = false): number {
@@ -667,7 +1180,7 @@ export class NeuroEvoAgent implements RLAgent {
 }
 
 /**
- * 4. Bandit Specialized Agents (UCB1 & Thompson Sampling)
+ * 6. Bandit Specialized Agents (UCB1 & Thompson Sampling)
  */
 export class BanditAgent implements RLAgent {
   readonly algoId: 'ucb1' | 'thompson';
@@ -676,7 +1189,6 @@ export class BanditAgent implements RLAgent {
   private rng: SeededRNG;
   private counts = new Array(8).fill(0);
   private means = new Array(8).fill(0);
-  private sqSums = new Array(8).fill(0);
   private totalSteps = 0;
 
   constructor(algoId: 'ucb1' | 'thompson', hp: Hyperparams) {
@@ -697,7 +1209,6 @@ export class BanditAgent implements RLAgent {
     if (seed !== undefined) this.rng = new SeededRNG(seed + 41);
     this.counts = new Array(8).fill(0);
     this.means = new Array(8).fill(0);
-    this.sqSums = new Array(8).fill(0);
     this.totalSteps = 0;
   }
 
@@ -711,7 +1222,6 @@ export class BanditAgent implements RLAgent {
       );
       return argmax(scores, this.rng);
     } else {
-      // Thompson Sampling with empirical Gaussian posterior
       const samples = this.means.map((m, a) => {
         const n = this.counts[a];
         const postStd = Math.sqrt(0.18 / (n + 0.5));
@@ -721,20 +1231,30 @@ export class BanditAgent implements RLAgent {
     }
   }
 
+  getDiagnostics(): AgentDiagnostics {
+    const scores = this.means.map((m, a) =>
+      this.counts[a] > 0
+        ? m + this.hp.ucbC * Math.sqrt(Math.log(this.totalSteps + 1) / this.counts[a])
+        : 1.5
+    );
+    return {
+      actionProbs: softmax(scores.map((s) => s * 4)),
+      qValues: [...this.means],
+      valueEstimate: Math.max(...this.means),
+    };
+  }
+
   observeStep(_obs: number[], action: number, reward: number): number {
     this.totalSteps += 1;
     const prevMean = this.means[action];
     this.counts[action] += 1;
     const n = this.counts[action];
     this.means[action] = prevMean + (reward - prevMean) / n;
-    this.sqSums[action] += (reward - prevMean) * (reward - this.means[action]);
     return Math.abs(reward - prevMean);
   }
 
   endEpisode(): number {
-    const avgStd =
-      this.counts.reduce((acc, n) => acc + 1 / Math.sqrt(Math.max(1, n)), 0) / 8;
-    return avgStd;
+    return this.counts.reduce((acc, n) => acc + 1 / Math.sqrt(Math.max(1, n)), 0) / 8;
   }
 
   serialize(): SerializedAgent {
@@ -747,7 +1267,7 @@ export class BanditAgent implements RLAgent {
 }
 
 /**
- * 5. Reference Baselines: Uniform Random & Domain Heuristic
+ * 7. Reference Baselines: Uniform Random & Domain Heuristic
  */
 export class BaselineAgent implements RLAgent {
   readonly algoId: 'random' | 'heuristic';
@@ -771,10 +1291,6 @@ export class BaselineAgent implements RLAgent {
     this.gridLayout = gridLayout;
   }
 
-  setGridLayout(layout: GridLayout): void {
-    this.gridLayout = layout;
-  }
-
   getEpsilon(): number {
     return this.algoId === 'random' ? 1 : 0;
   }
@@ -787,12 +1303,21 @@ export class BaselineAgent implements RLAgent {
     this.banditMeans = new Array(8).fill(1.0);
   }
 
+  getDiagnostics(obs: number[]): AgentDiagnostics {
+    if (this.algoId === 'random') {
+      return { actionProbs: new Array(this.actionCount).fill(1 / this.actionCount) };
+    }
+    const chosen = this.selectAction(obs);
+    const probs = new Array(this.actionCount).fill(0);
+    probs[chosen] = 1;
+    return { actionProbs: probs };
+  }
+
   selectAction(obs: number[]): number {
     if (this.algoId === 'random') {
       return this.rng.int(0, this.actionCount);
     }
 
-    // Domain-specific engineered heuristic controllers
     if (this.envId === 'cartpole') {
       const [x, xDot, theta, thetaDot] = obs;
       const control = theta * 3.4 + thetaDot * 1.15 + x * 0.45 + xDot * 0.35;
@@ -809,14 +1334,37 @@ export class BaselineAgent implements RLAgent {
       const [dx, y, vx, vy, angle, omega] = obs;
       const targetAngle = Math.max(-0.28, Math.min(0.28, -dx * 0.65 - vx * 0.45));
       const angleErr = targetAngle - angle - omega * 0.25;
-      if (angleErr < -0.09) return 1; // Left RCS
-      if (angleErr > 0.09) return 3; // Right RCS
+      if (angleErr < -0.09) return 1;
+      if (angleErr > 0.09) return 3;
       const targetVy = y > 0.25 ? -0.45 : -0.18;
-      if (vy < targetVy) return 2; // Main Thrust
-      return 0; // Coast
+      if (vy < targetVy) return 2;
+      return 0;
     }
 
-    // Bandit optimistic greedy baseline
+    if (this.envId === 'mountaincar') {
+      // Energy-pumping controller: push in the direction of velocity
+      const vel = obs[1] ?? 0;
+      return vel >= 0 ? 2 : 0;
+    }
+
+    if (this.envId === 'pendulum') {
+      // Swing-up energy pump when inverted, PD stabilizer when upright
+      const cosT = obs[0] ?? -1;
+      const sinT = obs[1] ?? 0;
+      const omega = (obs[2] ?? 0) * 8;
+      const angle = Math.atan2(sinT, cosT);
+      if (cosT > 0.72) {
+        const u = -8.5 * angle - 2.4 * omega;
+        if (u < -1.2) return 0;
+        if (u < -0.25) return 1;
+        if (u > 1.2) return 4;
+        if (u > 0.25) return 3;
+        return 2;
+      }
+      // Pump energy in direction of angular motion
+      return omega >= 0 ? 4 : 0;
+    }
+
     return argmax(this.banditMeans, this.rng);
   }
 
@@ -888,6 +1436,10 @@ export function createAgent(
   gridLayout?: GridLayout
 ): RLAgent {
   switch (algoId) {
+    case 'dqn':
+      return new DQNAgent(envId, hp);
+    case 'a2c':
+      return new A2CAgent(envId, hp);
     case 'q_learning':
       return new TabularTDAgent('q_learning', envId, hp);
     case 'sarsa':
@@ -913,7 +1465,11 @@ export function deserializeAgent(
   gridLayout?: GridLayout
 ): RLAgent {
   const agent = createAgent(serialized.algoId, serialized.envId, hp, gridLayout);
-  if (agent instanceof TabularTDAgent) {
+  if (agent instanceof DQNAgent) {
+    agent.loadState(serialized.state);
+  } else if (agent instanceof A2CAgent) {
+    agent.loadState(serialized.state);
+  } else if (agent instanceof TabularTDAgent) {
     agent.loadState(serialized.state);
   } else if (agent instanceof ReinforceAgent) {
     agent.loadState(serialized.state);

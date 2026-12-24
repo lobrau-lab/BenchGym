@@ -1,6 +1,8 @@
-export type EnvId = 'cartpole' | 'gridworld' | 'lander' | 'bandit';
+export type EnvId = 'cartpole' | 'gridworld' | 'lander' | 'bandit' | 'mountaincar' | 'pendulum';
 
 export type AlgoId =
+  | 'dqn'
+  | 'a2c'
   | 'q_learning'
   | 'sarsa'
   | 'reinforce'
@@ -12,10 +14,14 @@ export type AlgoId =
 
 export type StressConditionId = 'nominal' | 'noise' | 'physics' | 'adverse';
 
+export type GridPresetId = 'standard' | 'cliff_walk' | 'two_room';
+export type GridBrush = 'wall' | 'hazard' | 'start' | 'goal' | 'erase';
+
 export interface EnvPerturbations {
   obsNoise: number; // 0 to 0.35 std dev
   gravityScale: number; // 0.6 to 1.6 (or slip prob for gridworld / drift for bandit)
   windForce: number; // -1.5 to 1.5 (or hazard severity)
+  rewardShaping?: boolean; // optional dense reward shaping toggle
 }
 
 export interface Hyperparams {
@@ -28,6 +34,8 @@ export interface Hyperparams {
   populationSize: number; // for neuroevo
   mutationStd: number; // for neuroevo
   ucbC: number; // for UCB1
+  replayBatchSize: number; // for DQN
+  entropyCoef: number; // for A2C / REINFORCE
 }
 
 export interface EnvMeta {
@@ -42,6 +50,7 @@ export interface EnvMeta {
   compatibleAlgos: AlgoId[];
   defaultAlgo: AlgoId;
   manualHint: string;
+  supportsShaping?: boolean;
   perturbationLabels: {
     gravity: string;
     wind: string;
@@ -73,6 +82,7 @@ export interface EnvFrameState {
   lastAction: number;
   lastReward: number;
   totalReward: number;
+  failureReason?: string;
   // CartPole
   x?: number;
   xDot?: number;
@@ -106,6 +116,16 @@ export interface EnvFrameState {
   lastArmReward?: number;
   optimalArm?: number;
   cumulativeRegret?: number;
+  // MountainCar
+  carPos?: number;
+  carVel?: number;
+  carEnergy?: number;
+  carTrail?: number[];
+  // Pendulum Swing-Up
+  pendAngle?: number; // radians, 0 = upright, PI = hanging down
+  pendOmega?: number;
+  pendTorque?: number;
+  uprightStreak?: number;
 }
 
 export interface EpisodeMetric {
@@ -117,6 +137,14 @@ export interface EpisodeMetric {
   lossOrError: number;
   solved: boolean;
   regret?: number;
+  curriculumLevel?: number;
+}
+
+export interface AgentDiagnostics {
+  actionProbs: number[];
+  qValues?: number[];
+  valueEstimate?: number;
+  bufferFillPct?: number;
 }
 
 export interface SerializedAgent {
@@ -128,6 +156,7 @@ export interface SerializedAgent {
 export interface Checkpoint {
   id: string;
   name: string;
+  notes?: string;
   envId: EnvId;
   algoId: AlgoId;
   createdAt: string;
@@ -147,6 +176,7 @@ export interface RecordedEpisode {
   totalReward: number;
   steps: number;
   solved: boolean;
+  outcomeCategory: string;
   frames: EnvFrameState[];
 }
 
@@ -156,12 +186,23 @@ export interface ConditionEvalSummary {
   description: string;
   meanReward: number;
   stdReward: number;
+  ci95: number;
+  cvar10: number; // Mean of worst 10% rollouts (tail risk)
   medianReward: number;
   minReward: number;
   maxReward: number;
   passRate: number;
   avgSteps: number;
+  outcomeCounts: Record<string, number>;
   episodes: RecordedEpisode[];
+}
+
+export interface DegradationPoint {
+  intensity: number; // 0 to 1
+  label: string;
+  meanReward: number;
+  ci95: number;
+  passRate: number;
 }
 
 export interface FullEvalReport {
@@ -173,6 +214,7 @@ export interface FullEvalReport {
   baseSeed: number;
   timestamp: string;
   conditions: ConditionEvalSummary[];
+  degradationCurve: DegradationPoint[];
   robustnessScore: number; // % of nominal mean retained under stress
 }
 
@@ -184,4 +226,21 @@ export interface SweepTrialResult {
   solveRate: number;
   episodesToSolve: number | null;
   curve: { episode: number; movingAvg: number }[];
+}
+
+export interface GridSweepCell {
+  xValue: number;
+  yValue: number;
+  finalMovingAvg: number;
+  bestReward: number;
+  solveRate: number;
+}
+
+export interface GridSweepResult {
+  xParam: string;
+  yParam: string;
+  xValues: number[];
+  yValues: number[];
+  cells: GridSweepCell[];
+  bestCell: GridSweepCell;
 }

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Pause, Play, RefreshCw, Sliders } from 'lucide-react';
-import { PolicyRadarChart, SweepCurvesChart } from '../components/Charts';
+import { Grid3X3, Pause, Play, RefreshCw, Sliders, Swords } from 'lucide-react';
+import { GridHeatmap2D, PolicyRadarChart, SweepCurvesChart } from '../components/Charts';
 import { SimulationCanvas } from '../components/SimulationCanvas';
 import { createAgent, deserializeAgent, RLAgent } from '../engine/agents';
 import {
@@ -12,12 +12,23 @@ import {
 } from '../engine/environments';
 import {
   ArenaPolicyMetrics,
+  PairwiseMatrixRow,
   runArenaComparison,
+  runGridSweep2D,
   runHyperparameterSweep,
   runRecordedEpisode,
   SweepParamKey,
+  trainQuickBattleAgent,
 } from '../engine/evaluator';
-import { AlgoId, Checkpoint, EnvId, Hyperparams, RecordedEpisode, SweepTrialResult } from '../engine/types';
+import {
+  AlgoId,
+  Checkpoint,
+  EnvId,
+  GridSweepResult,
+  Hyperparams,
+  RecordedEpisode,
+  SweepTrialResult,
+} from '../engine/types';
 
 interface ArenaViewProps {
   checkpoints: Checkpoint[];
@@ -44,9 +55,39 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
   const [benchEpisodes, setBenchEpisodes] = useState(20);
   const [baseSeed, setBaseSeed] = useState(500);
 
-  // Build available policies for chosen environment
+  // Quick-trained ephemeral battle agents (from "Train & Pit Pair")
+  const [ephemeralBattlePolicies, setEphemeralBattlePolicies] = useState<
+    { id: string; envId: EnvId; name: string; algoId: AlgoId; agent: RLAgent }[]
+  >([]);
+  const trainableAlgos = useMemo(
+    () => ENV_CATALOG[envId].compatibleAlgos.filter((a) => !ALGO_CATALOG[a].isBaseline),
+    [envId]
+  );
+  const [battleAlgoA, setBattleAlgoA] = useState<AlgoId>(trainableAlgos[0] || 'dqn');
+  const [battleAlgoB, setBattleAlgoB] = useState<AlgoId>(
+    trainableAlgos[1] || trainableAlgos[0] || 'a2c'
+  );
+  const [battleBudget, setBattleBudget] = useState(50);
+
+  useEffect(() => {
+    const compat = ENV_CATALOG[envId].compatibleAlgos.filter((a) => !ALGO_CATALOG[a].isBaseline);
+    setBattleAlgoA(compat[0] || 'dqn');
+    setBattleAlgoB(compat[1] || compat[0] || 'a2c');
+  }, [envId]);
+
   const candidates = useMemo<CandidatePolicy[]>(() => {
     const list: CandidatePolicy[] = [];
+    ephemeralBattlePolicies
+      .filter((p) => p.envId === envId)
+      .forEach((p) => {
+        list.push({
+          id: p.id,
+          name: p.name,
+          algoId: p.algoId,
+          buildAgent: () => p.agent,
+        });
+      });
+
     if (activeLiveCheckpoint.envId === envId) {
       list.push({
         id: activeLiveCheckpoint.id,
@@ -67,8 +108,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
           id: cp.id,
           name: cp.name,
           algoId: cp.algoId,
-          buildAgent: () =>
-            deserializeAgent(cp.serializedAgent, cp.hyperparams, cp.gridLayout),
+          buildAgent: () => deserializeAgent(cp.serializedAgent, cp.hyperparams, cp.gridLayout),
         });
       });
 
@@ -85,10 +125,11 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
       buildAgent: () => createAgent('random', envId, DEFAULT_HYPERPARAMS, DEFAULT_GRID_LAYOUT),
     });
     return list;
-  }, [envId, checkpoints, activeLiveCheckpoint]);
+  }, [envId, checkpoints, activeLiveCheckpoint, ephemeralBattlePolicies]);
 
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [results, setResults] = useState<ArenaPolicyMetrics[]>([]);
+  const [pairwise, setPairwise] = useState<PairwiseMatrixRow[]>([]);
 
   // Live side-by-side race state
   const [raceSeed, setRaceSeed] = useState(777);
@@ -97,14 +138,16 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
   const [raceFrameIdx, setRaceFrameIdx] = useState(0);
   const [isRacing, setIsRacing] = useState(false);
 
-  // Hyperparameter sweep state
+  // Hyperparameter sweep state (1D & 2D)
+  const [sweepDim, setSweepDim] = useState<'1d' | '2d'>('1d');
   const [sweepEnvId, setSweepEnvId] = useState<EnvId>('cartpole');
-  const [sweepAlgoId, setSweepAlgoId] = useState<AlgoId>('neuroevo');
-  const [sweepParam, setSweepParam] = useState<SweepParamKey>('mutationStd');
+  const [sweepAlgoId, setSweepAlgoId] = useState<AlgoId>('dqn');
+  const [sweepParam, setSweepParam] = useState<SweepParamKey>('learningRate');
+  const [sweepParamY, setSweepParamY] = useState<SweepParamKey>('discountFactor');
   const [sweepEpisodes, setSweepEpisodes] = useState(40);
   const [sweepResults, setSweepResults] = useState<SweepTrialResult[]>([]);
+  const [gridSweepResult, setGridSweepResult] = useState<GridSweepResult | null>(null);
 
-  // Sync default selected policy IDs when env changes
   useEffect(() => {
     const defaults = candidates.slice(0, Math.min(3, candidates.length)).map((c) => c.id);
     setSelectedIds(defaults);
@@ -115,8 +158,10 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
     [candidates, selectedIds]
   );
 
-  const executeBenchmark = () => {
-    const active = selectedCandidates.length >= 2 ? selectedCandidates : candidates.slice(0, 2);
+  const executeBenchmark = (overrideCandidates?: CandidatePolicy[]) => {
+    const active =
+      overrideCandidates ||
+      (selectedCandidates.length >= 2 ? selectedCandidates : candidates.slice(0, 2));
     const payload = active.map((c, idx) => ({
       id: c.id,
       name: c.name,
@@ -124,10 +169,16 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
       color: ARENA_COLORS[idx % ARENA_COLORS.length],
       agent: c.buildAgent(),
     }));
-    const metrics = runArenaComparison(envId, payload, benchEpisodes, baseSeed, DEFAULT_GRID_LAYOUT);
+    const { metrics, pairwise: pw } = runArenaComparison(
+      envId,
+      payload,
+      benchEpisodes,
+      baseSeed,
+      DEFAULT_GRID_LAYOUT
+    );
     setResults(metrics);
+    setPairwise(pw);
 
-    // Also prepare synchronized race for top 2 selected policies
     if (active.length >= 2) {
       const epA = runRecordedEpisode(
         envId,
@@ -152,13 +203,39 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
     }
   };
 
-  // Auto-run comparison when env changes and candidates are ready
   useEffect(() => {
     if (selectedCandidates.length >= 2) {
       executeBenchmark();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [envId, selectedIds.join(',')]);
+
+  const handleQuickTrainBattle = () => {
+    const hp = { ...DEFAULT_HYPERPARAMS, seed: baseSeed };
+    const agentA = trainQuickBattleAgent(envId, battleAlgoA, hp, battleBudget, DEFAULT_GRID_LAYOUT);
+    const agentB = trainQuickBattleAgent(envId, battleAlgoB, hp, battleBudget, DEFAULT_GRID_LAYOUT);
+    const ts = Date.now();
+    const pA = {
+      id: `battle-a-${ts}`,
+      envId,
+      name: `${ALGO_CATALOG[battleAlgoA].shortName} (${battleBudget} ep)`,
+      algoId: battleAlgoA,
+      agent: agentA,
+    };
+    const pB = {
+      id: `battle-b-${ts}`,
+      envId,
+      name: `${ALGO_CATALOG[battleAlgoB].shortName} (${battleBudget} ep)`,
+      algoId: battleAlgoB,
+      agent: agentB,
+    };
+    setEphemeralBattlePolicies((prev) => [
+      pA,
+      pB,
+      ...prev.filter((x) => x.envId !== envId),
+    ]);
+    setSelectedIds([pA.id, pB.id, `heuristic-${envId}`]);
+  };
 
   const runNewRaceSeed = (nextSeed: number) => {
     setRaceSeed(nextSeed);
@@ -214,27 +291,45 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
     });
   };
 
-  // Sweep helper values per parameter
   const sweepPresetValues: Record<SweepParamKey, number[]> = {
     learningRate: [0.05, 0.15, 0.3, 0.5],
     epsilon: [0.1, 0.25, 0.45, 0.7],
     discountFactor: [0.85, 0.92, 0.96, 0.99],
     mutationStd: [0.12, 0.25, 0.4, 0.6],
     ucbC: [0.5, 1.0, 1.6, 2.4],
+    entropyCoef: [0.005, 0.02, 0.05, 0.1],
   };
 
   const handleRunSweep = () => {
-    const vals = sweepPresetValues[sweepParam];
-    const trials = runHyperparameterSweep(
-      sweepEnvId,
-      sweepAlgoId,
-      DEFAULT_HYPERPARAMS,
-      sweepParam,
-      vals,
-      sweepEpisodes,
-      DEFAULT_GRID_LAYOUT
-    );
-    setSweepResults(trials);
+    if (sweepDim === '1d') {
+      const vals = sweepPresetValues[sweepParam];
+      const trials = runHyperparameterSweep(
+        sweepEnvId,
+        sweepAlgoId,
+        DEFAULT_HYPERPARAMS,
+        sweepParam,
+        vals,
+        sweepEpisodes,
+        DEFAULT_GRID_LAYOUT
+      );
+      setSweepResults(trials);
+    } else {
+      const xVals = sweepPresetValues[sweepParam].slice(0, 3);
+      const yKey = sweepParamY === sweepParam ? 'discountFactor' : sweepParamY;
+      const yVals = sweepPresetValues[yKey].slice(0, 3);
+      const gridRes = runGridSweep2D(
+        sweepEnvId,
+        sweepAlgoId,
+        DEFAULT_HYPERPARAMS,
+        sweepParam,
+        xVals,
+        yKey,
+        yVals,
+        Math.min(35, sweepEpisodes),
+        DEFAULT_GRID_LAYOUT
+      );
+      setGridSweepResult(gridRes);
+    }
   };
 
   const bestSweepTrial = useMemo(() => {
@@ -253,7 +348,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
             Policy Arena &amp; Hyperparameter Sweeps
           </h1>
           <p className="mt-0.5 text-xs text-slate-500">
-            Benchmark policies head-to-head on identical seeds or sweep learning parameters empirically.
+            Run head-to-head seed-matched tournaments, quick algorithm face-offs, or 1D/2D parameter sweeps.
           </p>
         </div>
 
@@ -299,7 +394,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                         key={id}
                         type="button"
                         onClick={() => setEnvId(id)}
-                        className={`rounded px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        className={`rounded px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                           envId === id
                             ? 'bg-white text-slate-900 shadow-xs'
                             : 'text-slate-600 hover:text-slate-900'
@@ -312,7 +407,10 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                 </div>
 
                 <div>
-                  <label htmlFor="arena-eps" className="block text-xs font-medium text-slate-600 mb-1.5">
+                  <label
+                    htmlFor="arena-eps"
+                    className="block text-xs font-medium text-slate-600 mb-1.5"
+                  >
                     Episodes / Policy
                   </label>
                   <select
@@ -328,7 +426,10 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                 </div>
 
                 <div>
-                  <label htmlFor="arena-seed" className="block text-xs font-medium text-slate-600 mb-1.5">
+                  <label
+                    htmlFor="arena-seed"
+                    className="block text-xs font-medium text-slate-600 mb-1.5"
+                  >
                     Seed
                   </label>
                   <input
@@ -343,14 +444,63 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
 
               <button
                 type="button"
-                onClick={executeBenchmark}
+                onClick={() => executeBenchmark()}
                 className="rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 transition-colors whitespace-nowrap"
               >
                 Run Arena Benchmark
               </button>
             </div>
 
-            {/* Policy Selection Checkboxes */}
+            {/* Quick Train & Pit Battle Launcher */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-3.5">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-semibold text-slate-800">Quick Algorithm Face-Off:</span>
+                <select
+                  value={battleAlgoA}
+                  onChange={(e) => setBattleAlgoA(e.target.value as AlgoId)}
+                  aria-label="Algorithm A"
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-900"
+                >
+                  {trainableAlgos.map((a) => (
+                    <option key={a} value={a}>
+                      {ALGO_CATALOG[a].shortName}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-slate-400">vs</span>
+                <select
+                  value={battleAlgoB}
+                  onChange={(e) => setBattleAlgoB(e.target.value as AlgoId)}
+                  aria-label="Algorithm B"
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-900"
+                >
+                  {trainableAlgos.map((a) => (
+                    <option key={a} value={a}>
+                      {ALGO_CATALOG[a].shortName}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={battleBudget}
+                  onChange={(e) => setBattleBudget(Number(e.target.value))}
+                  aria-label="Training budget"
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1 font-mono text-xs text-slate-700"
+                >
+                  <option value={40}>40 train eps</option>
+                  <option value={80}>80 train eps</option>
+                </select>
+              </div>
+              <button
+                type="button"
+                onClick={handleQuickTrainBattle}
+                className="flex items-center gap-1.5 rounded-md border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-900 hover:bg-slate-100 whitespace-nowrap"
+              >
+                <Swords className="h-3.5 w-3.5" />
+                Train &amp; Pit Pair
+              </button>
+            </div>
+
+            {/* Policy Selection */}
             <div className="border-t border-slate-200 pt-3">
               <div className="mb-2 text-xs font-medium text-slate-600">
                 Select 2 to 4 Policies to Compare ({selectedIds.length} selected)
@@ -388,9 +538,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
           {results.length > 0 && (
             <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
               <div className="rounded-lg border border-slate-200 bg-white p-5 lg:col-span-5">
-                <h2 className="text-sm font-semibold text-slate-900">
-                  Multi-Axis Policy Profile
-                </h2>
+                <h2 className="text-sm font-semibold text-slate-900">Multi-Axis Policy Profile</h2>
                 <p className="text-xs text-slate-500 mb-3">
                   Normalized 0–100 benchmark across return, pass rate, stability, stress retention, and efficiency
                 </p>
@@ -410,11 +558,10 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
 
               <div className="rounded-lg border border-slate-200 bg-white lg:col-span-7 flex flex-col">
                 <div className="border-b border-slate-200 px-5 py-4">
-                  <h2 className="text-sm font-semibold text-slate-900">
-                    Head-to-Head Leaderboard
-                  </h2>
+                  <h2 className="text-sm font-semibold text-slate-900">Head-to-Head Leaderboard</h2>
                   <p className="text-xs text-slate-500">
-                    Evaluated on identical deterministic seed sets ({benchEpisodes} nominal + {benchEpisodes} adverse trials each)
+                    Evaluated on identical deterministic seed sets ({benchEpisodes} nominal +{' '}
+                    {benchEpisodes} adverse trials each)
                   </p>
                 </div>
                 <div className="overflow-x-auto flex-1">
@@ -422,10 +569,10 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                     <thead>
                       <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-medium text-slate-500">
                         <th className="px-5 py-2.5">Policy</th>
-                        <th className="px-4 py-2.5 text-right">Mean ± Std</th>
+                        <th className="px-4 py-2.5 text-right">Mean ± 95% CI</th>
+                        <th className="px-4 py-2.5 text-right">CVaR 10%</th>
                         <th className="px-4 py-2.5 text-right">Pass Rate</th>
-                        <th className="px-4 py-2.5 text-right">Stress Retention</th>
-                        <th className="px-5 py-2.5 text-right">Avg Steps</th>
+                        <th className="px-5 py-2.5 text-right">Retention</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200">
@@ -450,23 +597,87 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                             <td className="px-4 py-3 text-right font-mono font-medium tabular-nums text-slate-900">
                               {row.meanReward.toFixed(1)}{' '}
                               <span className="font-normal text-slate-400">
-                                ± {row.stdReward.toFixed(1)}
+                                ± {row.ci95.toFixed(1)}
                               </span>
+                            </td>
+                            <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700">
+                              {row.cvar10.toFixed(1)}
                             </td>
                             <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-800">
                               {row.passRate.toFixed(0)}%
                             </td>
-                            <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-800">
+                            <td className="px-5 py-3 text-right font-mono tabular-nums text-slate-800">
                               {row.noiseRetention.toFixed(0)}%
-                            </td>
-                            <td className="px-5 py-3 text-right font-mono tabular-nums text-slate-600">
-                              {row.avgSteps.toFixed(1)}
                             </td>
                           </tr>
                         ))}
                     </tbody>
                   </table>
                 </div>
+              </div>
+            </section>
+          )}
+
+          {/* Pairwise Seed-Matched Win-Rate Matrix */}
+          {pairwise.length >= 2 && (
+            <section className="rounded-lg border border-slate-200 bg-white">
+              <div className="border-b border-slate-200 px-5 py-4">
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Pairwise Seed-Matched Win-Rate Matrix
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Row policy win percentage against column policy across identical seeds (with mean return delta Δ)
+                </p>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-medium text-slate-500">
+                      <th className="px-5 py-2.5">Row Policy vs Column</th>
+                      {pairwise.map((col) => (
+                        <th key={col.policyId} className="px-4 py-2.5 text-right truncate max-w-[160px]">
+                          {col.policyName}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {pairwise.map((row) => (
+                      <tr key={row.policyId}>
+                        <td className="px-5 py-3 font-medium text-slate-900">{row.policyName}</td>
+                        {row.vsCells.map((cell) => {
+                          const isSelf = cell.opponentId === row.policyId;
+                          return (
+                            <td
+                              key={cell.opponentId}
+                              className={`px-4 py-3 text-right font-mono tabular-nums ${
+                                isSelf
+                                  ? 'text-slate-300 bg-slate-50/50'
+                                  : cell.winRate > 55
+                                  ? 'text-emerald-700 font-medium'
+                                  : cell.winRate < 45
+                                  ? 'text-red-600'
+                                  : 'text-slate-700'
+                              }`}
+                            >
+                              {isSelf ? (
+                                '—'
+                              ) : (
+                                <>
+                                  {cell.winRate.toFixed(0)}%{' '}
+                                  <span className="text-[10px] text-slate-400">
+                                    ({cell.meanDelta >= 0 ? '+' : ''}
+                                    {cell.meanDelta.toFixed(1)})
+                                  </span>
+                                </>
+                              )}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </section>
           )}
@@ -535,9 +746,41 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
           )}
         </>
       ) : (
-        /* Hyperparameter Sweep Workspace */
+        /* Hyperparameter Sweep Workspace (1D Curve & 2D Grid Heatmap) */
         <section className="space-y-6">
-          <div className="rounded-lg border border-slate-200 bg-white p-5">
+          <div className="rounded-lg border border-slate-200 bg-white p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-1 rounded-md bg-slate-100 p-1">
+                <button
+                  type="button"
+                  onClick={() => setSweepDim('1d')}
+                  className={`rounded px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                    sweepDim === '1d'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  1D Parameter Curve
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSweepDim('2d')}
+                  className={`rounded px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                    sweepDim === '2d'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  2D Grid Heatmap (3×3)
+                </button>
+              </div>
+              <span className="text-xs text-slate-500">
+                {sweepDim === '1d'
+                  ? 'Sweeps 4 values of one hyperparameter and overlays learning curves'
+                  : 'Evaluates 9 combinations of two hyperparameters in a calibrated matrix'}
+              </span>
+            </div>
+
             <div className="flex flex-wrap items-end justify-between gap-4">
               <div className="flex flex-wrap items-end gap-4">
                 <div>
@@ -552,6 +795,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                       setSweepEnvId(nextEnv);
                       setSweepAlgoId(ENV_CATALOG[nextEnv].defaultAlgo);
                       setSweepResults([]);
+                      setGridSweepResult(null);
                     }}
                     className="rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-900"
                   >
@@ -573,6 +817,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                     onChange={(e) => {
                       setSweepAlgoId(e.target.value as AlgoId);
                       setSweepResults([]);
+                      setGridSweepResult(null);
                     }}
                     className="rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-900"
                   >
@@ -588,7 +833,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
 
                 <div>
                   <label htmlFor="sw-param" className="block text-xs font-medium text-slate-600 mb-1.5">
-                    Parameter to Sweep
+                    {sweepDim === '2d' ? 'X-Axis Parameter' : 'Parameter to Sweep'}
                   </label>
                   <select
                     id="sw-param"
@@ -600,9 +845,33 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                     <option value="epsilon">Initial Epsilon (ε)</option>
                     <option value="discountFactor">Discount Factor (γ)</option>
                     <option value="mutationStd">Mutation Noise (σ)</option>
+                    <option value="entropyCoef">Entropy Bonus (β)</option>
                     <option value="ucbC">UCB Constant (c)</option>
                   </select>
                 </div>
+
+                {sweepDim === '2d' && (
+                  <div>
+                    <label
+                      htmlFor="sw-param-y"
+                      className="block text-xs font-medium text-slate-600 mb-1.5"
+                    >
+                      Y-Axis Parameter
+                    </label>
+                    <select
+                      id="sw-param-y"
+                      value={sweepParamY}
+                      onChange={(e) => setSweepParamY(e.target.value as SweepParamKey)}
+                      className="rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-900"
+                    >
+                      <option value="discountFactor">Discount Factor (γ)</option>
+                      <option value="epsilon">Initial Epsilon (ε)</option>
+                      <option value="learningRate">Learning Rate (α)</option>
+                      <option value="entropyCoef">Entropy Bonus (β)</option>
+                      <option value="mutationStd">Mutation Noise (σ)</option>
+                    </select>
+                  </div>
+                )}
 
                 <div>
                   <label htmlFor="sw-eps" className="block text-xs font-medium text-slate-600 mb-1.5">
@@ -626,100 +895,147 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                 onClick={handleRunSweep}
                 className="flex items-center gap-1.5 rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 transition-colors whitespace-nowrap"
               >
-                <Sliders className="h-3.5 w-3.5" />
-                Run 4-Point Sweep
+                {sweepDim === '2d' ? (
+                  <Grid3X3 className="h-3.5 w-3.5" />
+                ) : (
+                  <Sliders className="h-3.5 w-3.5" />
+                )}
+                {sweepDim === '2d' ? 'Run 3×3 Grid Search' : 'Run 4-Point Sweep'}
               </button>
             </div>
           </div>
 
-          {sweepResults.length === 0 ? (
+          {sweepDim === '1d' ? (
+            sweepResults.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-slate-300 bg-white px-6 py-12 text-center">
+                <p className="text-sm font-medium text-slate-800">No 1D sweep trials executed yet</p>
+                <p className="mt-1 text-xs text-slate-500">
+                  Select an environment, algorithm, and parameter above, then run a 4-point empirical sweep.
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+                <div className="rounded-lg border border-slate-200 bg-white p-5 lg:col-span-7">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-sm font-semibold text-slate-900">
+                        Sweep Learning Curves (10-Ep Moving Average)
+                      </h2>
+                      <p className="text-xs text-slate-500">
+                        {ENV_CATALOG[sweepEnvId].name} · {ALGO_CATALOG[sweepAlgoId].name}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-3 text-[11px] font-mono text-slate-600">
+                      {sweepResults.map((tr, idx) => (
+                        <span key={tr.label} className="flex items-center gap-1.5">
+                          <span
+                            className="inline-block h-2 w-2 rounded-xs"
+                            style={{ backgroundColor: SWEEP_COLORS[idx % SWEEP_COLORS.length] }}
+                          />
+                          {tr.paramValue}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                  <SweepCurvesChart
+                    trials={sweepResults}
+                    solvedThreshold={ENV_CATALOG[sweepEnvId].solvedThreshold}
+                  />
+                </div>
+
+                <div className="rounded-lg border border-slate-200 bg-white lg:col-span-5 flex flex-col">
+                  <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
+                    <div>
+                      <h2 className="text-sm font-semibold text-slate-900">Trial Ranking</h2>
+                      <p className="text-xs text-slate-500">Sorted by final 10-episode return</p>
+                    </div>
+                    {bestSweepTrial && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onApplySweepWinner(sweepEnvId, sweepAlgoId, {
+                            [sweepParam]: bestSweepTrial.paramValue,
+                          })
+                        }
+                        className="rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        Apply Best ({bestSweepTrial.paramValue})
+                      </button>
+                    )}
+                  </div>
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-medium text-slate-500">
+                        <th className="px-5 py-2.5">Value</th>
+                        <th className="px-4 py-2.5 text-right">Final MA10</th>
+                        <th className="px-4 py-2.5 text-right">Best</th>
+                        <th className="px-5 py-2.5 text-right">Solve Ep</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {[...sweepResults]
+                        .sort((a, b) => b.finalMovingAvg - a.finalMovingAvg)
+                        .map((tr) => (
+                          <tr key={tr.label} className="hover:bg-slate-50">
+                            <td className="px-5 py-3 font-mono font-medium tabular-nums text-slate-900">
+                              {tr.paramValue}
+                            </td>
+                            <td className="px-4 py-3 text-right font-mono font-medium tabular-nums text-slate-900">
+                              {tr.finalMovingAvg.toFixed(1)}
+                            </td>
+                            <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-600">
+                              {tr.bestReward.toFixed(1)}
+                            </td>
+                            <td className="px-5 py-3 text-right font-mono tabular-nums text-slate-600">
+                              {tr.episodesToSolve !== null ? `Ep ${tr.episodesToSolve}` : '—'}
+                            </td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )
+          ) : !gridSweepResult ? (
             <div className="rounded-lg border border-dashed border-slate-300 bg-white px-6 py-12 text-center">
-              <p className="text-sm font-medium text-slate-800">No sweep trials executed yet</p>
+              <p className="text-sm font-medium text-slate-800">No 2D grid search executed yet</p>
               <p className="mt-1 text-xs text-slate-500">
-                Select an environment, algorithm, and parameter above, then run a 4-point empirical sweep.
+                Choose X and Y hyperparameters above and run a 3×3 empirical heatmap search.
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-              <div className="rounded-lg border border-slate-200 bg-white p-5 lg:col-span-7">
-                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h2 className="text-sm font-semibold text-slate-900">
-                      Sweep Learning Curves (10-Ep Moving Average)
-                    </h2>
-                    <p className="text-xs text-slate-500">
-                      {ENV_CATALOG[sweepEnvId].name} · {ALGO_CATALOG[sweepAlgoId].name}
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap gap-3 text-[11px] font-mono text-slate-600">
-                    {sweepResults.map((tr, idx) => (
-                      <span key={tr.label} className="flex items-center gap-1.5">
-                        <span
-                          className="inline-block h-2 w-2 rounded-xs"
-                          style={{ backgroundColor: SWEEP_COLORS[idx % SWEEP_COLORS.length] }}
-                        />
-                        {tr.paramValue}
-                      </span>
-                    ))}
-                  </div>
+            <div className="rounded-lg border border-slate-200 bg-white p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    2D Hyperparameter Sensitivity Heatmap
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Click any matrix cell to load its exact parameter pair directly into the Train workspace.
+                  </p>
                 </div>
-                <SweepCurvesChart
-                  trials={sweepResults}
-                  solvedThreshold={ENV_CATALOG[sweepEnvId].solvedThreshold}
-                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    onApplySweepWinner(sweepEnvId, sweepAlgoId, {
+                      [gridSweepResult.xParam]: gridSweepResult.bestCell.xValue,
+                      [gridSweepResult.yParam]: gridSweepResult.bestCell.yValue,
+                    })
+                  }
+                  className="rounded-md bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap"
+                >
+                  Apply Best ({gridSweepResult.bestCell.xValue}, {gridSweepResult.bestCell.yValue})
+                </button>
               </div>
-
-              <div className="rounded-lg border border-slate-200 bg-white lg:col-span-5 flex flex-col">
-                <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
-                  <div>
-                    <h2 className="text-sm font-semibold text-slate-900">Trial Ranking</h2>
-                    <p className="text-xs text-slate-500">Sorted by final 10-episode return</p>
-                  </div>
-                  {bestSweepTrial && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onApplySweepWinner(sweepEnvId, sweepAlgoId, {
-                          [sweepParam]: bestSweepTrial.paramValue,
-                        })
-                      }
-                      className="rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap"
-                    >
-                      Apply Best ({bestSweepTrial.paramValue})
-                    </button>
-                  )}
-                </div>
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-medium text-slate-500">
-                      <th className="px-5 py-2.5">Value</th>
-                      <th className="px-4 py-2.5 text-right">Final MA10</th>
-                      <th className="px-4 py-2.5 text-right">Best</th>
-                      <th className="px-5 py-2.5 text-right">Solve Ep</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200">
-                    {[...sweepResults]
-                      .sort((a, b) => b.finalMovingAvg - a.finalMovingAvg)
-                      .map((tr) => (
-                        <tr key={tr.label} className="hover:bg-slate-50">
-                          <td className="px-5 py-3 font-mono font-medium tabular-nums text-slate-900">
-                            {tr.paramValue}
-                          </td>
-                          <td className="px-4 py-3 text-right font-mono font-medium tabular-nums text-slate-900">
-                            {tr.finalMovingAvg.toFixed(1)}
-                          </td>
-                          <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-600">
-                            {tr.bestReward.toFixed(1)}
-                          </td>
-                          <td className="px-5 py-3 text-right font-mono tabular-nums text-slate-600">
-                            {tr.episodesToSolve !== null ? `Ep ${tr.episodesToSolve}` : '—'}
-                          </td>
-                        </tr>
-                      ))}
-                  </tbody>
-                </table>
-              </div>
+              <GridHeatmap2D
+                result={gridSweepResult}
+                onSelectCell={(cell) =>
+                  onApplySweepWinner(sweepEnvId, sweepAlgoId, {
+                    [gridSweepResult.xParam]: cell.xValue,
+                    [gridSweepResult.yParam]: cell.yValue,
+                  })
+                }
+              />
             </div>
           )}
         </section>

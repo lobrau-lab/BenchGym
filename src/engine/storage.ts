@@ -7,15 +7,16 @@ import {
 } from './environments';
 import { AlgoId, Checkpoint, EnvId, EpisodeMetric, Hyperparams } from './types';
 
-const STORAGE_KEY = 'benchgym_checkpoints_v1';
+const STORAGE_KEY = 'benchgym_checkpoints_v2';
 
-function trainFastStarterCheckpoint(
+export function trainFastStarterCheckpoint(
   id: string,
   name: string,
   envId: EnvId,
   algoId: AlgoId,
   episodes: number,
-  hpOverrides: Partial<Hyperparams>
+  hpOverrides: Partial<Hyperparams>,
+  notes?: string
 ): Checkpoint {
   const hp: Hyperparams = { ...DEFAULT_HYPERPARAMS, ...hpOverrides };
   const env = createEnvironment(envId, DEFAULT_GRID_LAYOUT);
@@ -70,6 +71,7 @@ function trainFastStarterCheckpoint(
   return {
     id,
     name,
+    notes,
     envId,
     algoId,
     createdAt: new Date().toISOString(),
@@ -84,27 +86,15 @@ function trainFastStarterCheckpoint(
   };
 }
 
-export function loadCheckpoints(): Checkpoint[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Checkpoint[];
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed;
-      }
-    }
-  } catch {
-    // Fall through to real starter training
-  }
-
-  // Generate 2 genuinely trained starter checkpoints in-browser on first launch
+export function generateStarterCheckpoints(): Checkpoint[] {
   const starter1 = trainFastStarterCheckpoint(
     'starter-cartpole-es',
     'CartPole NeuroEvo Baseline',
     'cartpole',
     'neuroevo',
     48,
-    { seed: 42, populationSize: 16, mutationStd: 0.3 }
+    { seed: 42, populationSize: 16, mutationStd: 0.3 },
+    '48-episode evolutionary policy trained on nominal physics'
   );
 
   const starter2 = trainFastStarterCheckpoint(
@@ -113,10 +103,37 @@ export function loadCheckpoints(): Checkpoint[] {
     'gridworld',
     'q_learning',
     90,
-    { seed: 108, learningRate: 0.25, discountFactor: 0.96, epsilon: 0.5, epsilonDecay: 0.965 }
+    { seed: 108, learningRate: 0.25, discountFactor: 0.96, epsilon: 0.5, epsilonDecay: 0.965 },
+    'Tabular Q-learning converged on Standard Lab map'
   );
 
-  const starters = [starter1, starter2];
+  const starter3 = trainFastStarterCheckpoint(
+    'starter-mountaincar-dqn',
+    'MountainCar DQN Shaped',
+    'mountaincar',
+    'dqn',
+    55,
+    { seed: 77, learningRate: 0.16, discountFactor: 0.98, epsilon: 0.45, epsilonDecay: 0.96 },
+    '2-layer DQN with experience replay on energy-shaped valley'
+  );
+
+  return [starter1, starter2, starter3];
+}
+
+export function loadCheckpoints(): Checkpoint[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('benchgym_checkpoints_v1');
+    if (raw) {
+      const parsed = JSON.parse(raw) as Checkpoint[];
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Fall through to starter generation
+  }
+
+  const starters = generateStarterCheckpoints();
   saveCheckpoints(starters);
   return starters;
 }
@@ -125,7 +142,7 @@ export function saveCheckpoints(checkpoints: Checkpoint[]): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(checkpoints));
   } catch {
-    // Ignore storage quota errors gracefully
+    // Ignore storage quota errors
   }
 }
 

@@ -12,10 +12,12 @@ import {
   DEFAULT_HYPERPARAMS,
   DEFAULT_PERTURBATIONS,
   ENV_CATALOG,
+  GRID_PRESETS,
   GymEnvironment,
 } from './engine/environments';
-import { loadCheckpoints, saveCheckpoints } from './engine/storage';
+import { generateStarterCheckpoints, loadCheckpoints, saveCheckpoints } from './engine/storage';
 import {
+  AgentDiagnostics,
   AlgoId,
   Checkpoint,
   EnvFrameState,
@@ -23,7 +25,9 @@ import {
   EnvPerturbations,
   EpisodeMetric,
   FullEvalReport,
+  GridBrush,
   GridLayout,
+  GridPresetId,
   Hyperparams,
 } from './engine/types';
 import { ArenaView } from './views/ArenaView';
@@ -40,8 +44,13 @@ export default function App() {
   const [envId, setEnvId] = useState<EnvId>('cartpole');
   const [algoId, setAlgoId] = useState<AlgoId>('neuroevo');
   const [hyperparams, setHyperparams] = useState<Hyperparams>({ ...DEFAULT_HYPERPARAMS });
-  const [perturbations, setPerturbations] = useState<EnvPerturbations>({ ...DEFAULT_PERTURBATIONS });
+  const [perturbations, setPerturbations] = useState<EnvPerturbations>({
+    ...DEFAULT_PERTURBATIONS,
+  });
+  const [curriculumEnabled, setCurriculumEnabled] = useState(false);
+  const [curriculumLevel, setCurriculumLevel] = useState(0);
   const [gridLayout, setGridLayout] = useState<GridLayout>({ ...DEFAULT_GRID_LAYOUT });
+  const [gridBrush, setGridBrush] = useState<GridBrush>('wall');
 
   // Live training runtime state
   const [isTraining, setIsTraining] = useState(false);
@@ -55,7 +64,7 @@ export default function App() {
   const [evalTargetId, setEvalTargetId] = useState<string>('live-session');
   const [evalReport, setEvalReport] = useState<FullEvalReport | null>(null);
 
-  // Mutable engine refs for zero-lag animation & batch training
+  // Mutable engine refs for smooth animation & fast synchronous batches
   const envRef = useRef<GymEnvironment>(createEnvironment('cartpole', DEFAULT_GRID_LAYOUT));
   const agentRef = useRef<RLAgent>(createAgent('neuroevo', 'cartpole', DEFAULT_HYPERPARAMS));
   const obsRef = useRef<number[]>([]);
@@ -64,20 +73,37 @@ export default function App() {
   const epStepsRef = useRef(0);
   const epRewardRef = useRef(0);
   const recentWindowRef = useRef<number[]>([]);
+  const curriculumLevelRef = useRef(0);
+
   const [frame, setFrame] = useState<EnvFrameState>(() => {
     const init = envRef.current.reset(DEFAULT_HYPERPARAMS.seed, DEFAULT_PERTURBATIONS);
     obsRef.current = init.obs;
     agentRef.current.startEpisode(DEFAULT_HYPERPARAMS.seed);
     return init.frame;
   });
+  const [diagnostics, setDiagnostics] = useState<AgentDiagnostics>(() =>
+    agentRef.current.getDiagnostics(obsRef.current)
+  );
   const [gridHeatmap, setGridHeatmap] = useState<Record<string, GridHeatmapCell> | undefined>(
     undefined
   );
 
-  // Sync checkpoints to localStorage whenever modified
   useEffect(() => {
     saveCheckpoints(checkpoints);
   }, [checkpoints]);
+
+  const computeEffectivePerturbations = useCallback(
+    (base: EnvPerturbations, currEnabled: boolean, currLvl: number): EnvPerturbations => {
+      if (!currEnabled) return base;
+      return {
+        ...base,
+        obsNoise: Math.max(base.obsNoise, currLvl * 0.14),
+        gravityScale: Math.max(base.gravityScale, 1.0 + currLvl * 0.35),
+        windForce: Math.abs(base.windForce) > 0.01 ? base.windForce : currLvl * 0.85,
+      };
+    },
+    []
+  );
 
   const refreshHeatmap = useCallback((layout: GridLayout) => {
     if (agentRef.current.getGridValueMap) {
@@ -111,6 +137,8 @@ export default function App() {
       epLossAccRef.current = 0;
       epStepsRef.current = 0;
       epRewardRef.current = 0;
+      curriculumLevelRef.current = 0;
+      setCurriculumLevel(0);
 
       const seed = nextHp.seed + epCountRef.current * 17;
       const init = env.reset(seed, nextPert);
@@ -119,6 +147,7 @@ export default function App() {
 
       setMetrics(restoredMetrics);
       setFrame(init.frame);
+      setDiagnostics(agent.getDiagnostics(init.obs));
       if (nextEnvId === 'gridworld' && agent.getGridValueMap) {
         setGridHeatmap(agent.getGridValueMap(nextGrid));
       } else {
@@ -141,6 +170,17 @@ export default function App() {
       const ma =
         recentWindowRef.current.reduce((a, b) => a + b, 0) / recentWindowRef.current.length;
 
+      // Adaptive curriculum progression: ramp up when MA nears threshold, ease back slightly if struggling
+      if (curriculumEnabled) {
+        const thresh = ENV_CATALOG[envId].solvedThreshold;
+        const progress = thresh > 0 ? ma / thresh : ma >= thresh ? 1 : 0.4;
+        if (progress >= 0.78) {
+          curriculumLevelRef.current = Math.min(1, curriculumLevelRef.current + 0.08);
+        } else if (progress < 0.45) {
+          curriculumLevelRef.current = Math.max(0, curriculumLevelRef.current - 0.04);
+        }
+      }
+
       const metric: EpisodeMetric = {
         episode: epCountRef.current,
         reward: totalReward,
@@ -150,20 +190,25 @@ export default function App() {
         lossOrError,
         solved,
         regret: lastFrame.cumulativeRegret,
+        curriculumLevel: curriculumEnabled ? curriculumLevelRef.current : 0,
       };
 
-      // Prepare next episode
       epLossAccRef.current = 0;
       epStepsRef.current = 0;
       epRewardRef.current = 0;
       const nextSeed = hyperparams.seed + epCountRef.current * 17;
-      const resetRes = envRef.current.reset(nextSeed, perturbations);
+      const effPert = computeEffectivePerturbations(
+        perturbations,
+        curriculumEnabled,
+        curriculumLevelRef.current
+      );
+      const resetRes = envRef.current.reset(nextSeed, effPert);
       obsRef.current = resetRes.obs;
       agentRef.current.startEpisode(nextSeed);
 
       return metric;
     },
-    [hyperparams.seed, perturbations]
+    [hyperparams.seed, perturbations, curriculumEnabled, envId, computeEffectivePerturbations]
   );
 
   const runSingleEpisodeSync = useCallback((): {
@@ -194,6 +239,25 @@ export default function App() {
     const metric = finalizeEpisode(solved, lastFrame);
     return { metric, finalFrame: lastFrame };
   }, [envId, finalizeEpisode]);
+
+  // Fast batch training burst (+50 or +200 episodes instantaneously)
+  const handleRunBatchEpisodes = useCallback(
+    (count: number) => {
+      const batchMetrics: EpisodeMetric[] = [];
+      let lastFrame = envRef.current.getFrame();
+      for (let i = 0; i < count; i++) {
+        const { metric, finalFrame } = runSingleEpisodeSync();
+        batchMetrics.push(metric);
+        lastFrame = finalFrame;
+      }
+      setFrame(lastFrame);
+      setDiagnostics(agentRef.current.getDiagnostics(obsRef.current));
+      setCurriculumLevel(curriculumLevelRef.current);
+      setMetrics((prev) => [...prev, ...batchMetrics].slice(-300));
+      if (envId === 'gridworld') refreshHeatmap(gridLayout);
+    },
+    [envId, gridLayout, refreshHeatmap, runSingleEpisodeSync]
+  );
 
   // Live training loop
   useEffect(() => {
@@ -236,8 +300,10 @@ export default function App() {
       }
 
       setFrame(displayFrame);
+      setDiagnostics(agentRef.current.getDiagnostics(obsRef.current));
       if (newMetrics.length > 0) {
-        setMetrics((prev) => [...prev, ...newMetrics].slice(-250));
+        setCurriculumLevel(curriculumLevelRef.current);
+        setMetrics((prev) => [...prev, ...newMetrics].slice(-300));
         if (envId === 'gridworld') {
           refreshHeatmap(gridLayout);
         }
@@ -256,12 +322,12 @@ export default function App() {
     refreshHeatmap,
   ]);
 
-  // Manual action step handler
   const handleManualAction = useCallback(
     (action: number) => {
       const res = envRef.current.step(action);
       obsRef.current = res.obs;
       setFrame(res.frame);
+      setDiagnostics(agentRef.current.getDiagnostics(res.obs));
       if (res.done) {
         window.setTimeout(() => {
           const nextSeed = hyperparams.seed + Math.floor(Math.random() * 10000);
@@ -274,7 +340,7 @@ export default function App() {
     [hyperparams.seed, perturbations]
   );
 
-  // Keyboard bindings when manual control is active
+  // Full keyboard bindings across all 6 environments when Manual Control is active
   useEffect(() => {
     if (!manualMode || activeTab !== 'train') return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -315,6 +381,34 @@ export default function App() {
           e.preventDefault();
           handleManualAction(0);
         }
+      } else if (envId === 'mountaincar') {
+        if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') {
+          e.preventDefault();
+          handleManualAction(0);
+        } else if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S' || e.key === ' ') {
+          e.preventDefault();
+          handleManualAction(1);
+        } else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') {
+          e.preventDefault();
+          handleManualAction(2);
+        }
+      } else if (envId === 'pendulum') {
+        if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') {
+          e.preventDefault();
+          handleManualAction(0);
+        } else if (e.key === 'q' || e.key === 'Q') {
+          e.preventDefault();
+          handleManualAction(1);
+        } else if (e.key === ' ' || e.key === 's' || e.key === 'S') {
+          e.preventDefault();
+          handleManualAction(2);
+        } else if (e.key === 'e' || e.key === 'E') {
+          e.preventDefault();
+          handleManualAction(3);
+        } else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') {
+          e.preventDefault();
+          handleManualAction(4);
+        }
       } else if (envId === 'bandit') {
         const num = parseInt(e.key, 10);
         if (num >= 1 && num <= 8) {
@@ -327,7 +421,6 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [manualMode, activeTab, envId, handleManualAction]);
 
-  // Handlers
   const handleSelectEnv = (nextEnv: EnvId) => {
     const nextAlgo = ENV_CATALOG[nextEnv].compatibleAlgos.includes(algoId)
       ? algoId
@@ -349,61 +442,70 @@ export default function App() {
   };
 
   const handleChangePerturbations = (patch: Partial<EnvPerturbations>) => {
-    const next = { ...perturbations, ...patch };
-    setPerturbations(next);
+    setPerturbations((prev) => ({ ...prev, ...patch }));
   };
 
   const handleStepEpisode = () => {
     const { metric, finalFrame } = runSingleEpisodeSync();
     setFrame(finalFrame);
-    setMetrics((prev) => [...prev, metric].slice(-250));
+    setDiagnostics(agentRef.current.getDiagnostics(obsRef.current));
+    setCurriculumLevel(curriculumLevelRef.current);
+    setMetrics((prev) => [...prev, metric].slice(-300));
     if (envId === 'gridworld') refreshHeatmap(gridLayout);
   };
 
   const handleGridCellClick = (row: number, col: number) => {
     if (envId !== 'gridworld') return;
-    if (
-      (row === gridLayout.start[0] && col === gridLayout.start[1]) ||
-      (row === gridLayout.goal[0] && col === gridLayout.goal[1])
-    ) {
-      return;
-    }
     const key = `${row},${col}`;
-    const inWalls = gridLayout.walls.includes(key);
-    const inHazards = gridLayout.hazards.includes(key);
+    const isStart = row === gridLayout.start[0] && col === gridLayout.start[1];
+    const isGoal = row === gridLayout.goal[0] && col === gridLayout.goal[1];
 
+    let nextStart: [number, number] = [...gridLayout.start];
+    let nextGoal: [number, number] = [...gridLayout.goal];
     let nextWalls = gridLayout.walls.filter((k) => k !== key);
     let nextHazards = gridLayout.hazards.filter((k) => k !== key);
 
-    if (!inWalls && !inHazards) {
-      nextWalls = [...nextWalls, key];
-    } else if (inWalls) {
-      nextHazards = [...nextHazards, key];
+    if (gridBrush === 'start' && !isGoal) {
+      nextStart = [row, col];
+    } else if (gridBrush === 'goal' && !isStart) {
+      nextGoal = [row, col];
+    } else if (gridBrush === 'wall' && !isStart && !isGoal) {
+      if (!gridLayout.walls.includes(key)) nextWalls = [...nextWalls, key];
+    } else if (gridBrush === 'hazard' && !isStart && !isGoal) {
+      if (!gridLayout.hazards.includes(key)) nextHazards = [...nextHazards, key];
     }
 
     const nextLayout: GridLayout = {
       ...gridLayout,
+      start: nextStart,
+      goal: nextGoal,
       walls: nextWalls,
       hazards: nextHazards,
     };
     setGridLayout(nextLayout);
     if (envRef.current.setGridLayout) {
       envRef.current.setGridLayout(nextLayout);
-      setFrame(envRef.current.getFrame());
+      const resetRes = envRef.current.reset(hyperparams.seed, perturbations);
+      obsRef.current = resetRes.obs;
+      setFrame(resetRes.frame);
     }
   };
 
-  const handleResetGridLayout = () => {
-    const next = { ...DEFAULT_GRID_LAYOUT };
-    setGridLayout(next);
-    if (envRef.current.setGridLayout) {
-      envRef.current.setGridLayout(next);
-      setFrame(envRef.current.getFrame());
-    }
+  const handleSelectGridPreset = (presetId: GridPresetId) => {
+    const preset = GRID_PRESETS[presetId].layout;
+    const cloned: GridLayout = {
+      ...preset,
+      start: [...preset.start],
+      goal: [...preset.goal],
+      walls: [...preset.walls],
+      hazards: [...preset.hazards],
+    };
+    setGridLayout(cloned);
+    rebuildSession('gridworld', algoId, hyperparams, perturbations, cloned);
   };
 
   const buildLiveCheckpointSnapshot = useCallback(
-    (id = 'live-session', customName?: string): Checkpoint => {
+    (id = 'live-session', customName?: string, notes?: string): Checkpoint => {
       const epCount = metrics.length > 0 ? metrics[metrics.length - 1].episode : 0;
       const ma = metrics.length > 0 ? metrics[metrics.length - 1].movingAvg : 0;
       const best = metrics.length > 0 ? Math.max(...metrics.map((m) => m.reward)) : 0;
@@ -417,6 +519,7 @@ export default function App() {
         name:
           customName ||
           `Live Session (${ENV_CATALOG[envId].shortName} · ${ALGO_CATALOG[algoId].shortName})`,
+        notes,
         envId,
         algoId,
         createdAt: new Date().toISOString(),
@@ -438,10 +541,10 @@ export default function App() {
     [buildLiveCheckpointSnapshot]
   );
 
-  const handleSaveCheckpoint = (customName?: string) => {
+  const handleSaveCheckpoint = (customName?: string, notes?: string) => {
     const epCount = metrics.length > 0 ? metrics[metrics.length - 1].episode : 0;
     const defaultName = `${ENV_CATALOG[envId].shortName} ${ALGO_CATALOG[algoId].shortName} Ep ${epCount}`;
-    const snap = buildLiveCheckpointSnapshot(`cp-${Date.now()}`, customName || defaultName);
+    const snap = buildLiveCheckpointSnapshot(`cp-${Date.now()}`, customName || defaultName, notes);
     setCheckpoints((prev) => [snap, ...prev]);
     setSaveFeedback(`Saved "${snap.name}"`);
     window.setTimeout(() => setSaveFeedback(null), 2600);
@@ -452,9 +555,17 @@ export default function App() {
     const agent = deserializeAgent(cp.serializedAgent, cp.hyperparams, layout);
     setEnvId(cp.envId);
     setAlgoId(cp.algoId);
-    setHyperparams({ ...cp.hyperparams });
+    setHyperparams({ ...DEFAULT_HYPERPARAMS, ...cp.hyperparams });
     if (cp.gridLayout) setGridLayout(cp.gridLayout);
-    rebuildSession(cp.envId, cp.algoId, cp.hyperparams, perturbations, layout, agent, cp.recentMetrics);
+    rebuildSession(
+      cp.envId,
+      cp.algoId,
+      { ...DEFAULT_HYPERPARAMS, ...cp.hyperparams },
+      perturbations,
+      layout,
+      agent,
+      cp.recentMetrics
+    );
     setActiveTab('train');
   };
 
@@ -477,7 +588,6 @@ export default function App() {
     setActiveTab('train');
   };
 
-  // Top-bar single primary action adapts cleanly to current workspace
   const handleTopBarAction = () => {
     if (activeTab === 'train') {
       if (manualMode) setManualMode(false);
@@ -496,12 +606,16 @@ export default function App() {
     { id: 'checkpoints', label: 'Checkpoints' },
   ];
 
+  const effectivePerturbations = useMemo(
+    () => computeEffectivePerturbations(perturbations, curriculumEnabled, curriculumLevel),
+    [perturbations, curriculumEnabled, curriculumLevel, computeEffectivePerturbations]
+  );
+
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col">
       {/* Strict 1-Row, 3-Zone Top Bar Contract */}
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white">
         <div className="mx-auto flex h-14 max-w-[1440px] items-center justify-between gap-8 px-4 lg:px-6">
-          {/* Zone 1: Single-element brand wordmark */}
           <button
             type="button"
             onClick={() => setActiveTab('train')}
@@ -510,7 +624,6 @@ export default function App() {
             BenchGym
           </button>
 
-          {/* Zone 2: 4 concise single-line text nav links */}
           <nav className="flex items-center gap-6 overflow-x-auto" aria-label="Primary workspaces">
             {navItems.map((item) => {
               const active = activeTab === item.id;
@@ -524,15 +637,12 @@ export default function App() {
                   }`}
                 >
                   {item.label}
-                  {active && (
-                    <span className="absolute right-0 bottom-0 left-0 h-0.5 bg-blue-600" />
-                  )}
+                  {active && <span className="absolute right-0 bottom-0 left-0 h-0.5 bg-blue-600" />}
                 </button>
               );
             })}
           </nav>
 
-          {/* Zone 3: 1 primary CTA button */}
           <div className="shrink-0">
             <button
               type="button"
@@ -549,24 +659,37 @@ export default function App() {
         </div>
       </header>
 
-      {/* Active Workspace Viewport */}
       <div className="flex-1">
         {activeTab === 'train' && (
           <TrainView
             envId={envId}
             algoId={algoId}
             hyperparams={hyperparams}
-            perturbations={perturbations}
+            perturbations={effectivePerturbations}
+            curriculumEnabled={curriculumEnabled}
+            curriculumLevel={curriculumLevel}
             isTraining={isTraining}
             speed={speed}
             manualMode={manualMode}
             frame={frame}
+            diagnostics={diagnostics}
             metrics={metrics}
             gridHeatmap={gridHeatmap}
+            gridBrush={gridBrush}
             onSelectEnv={handleSelectEnv}
             onSelectAlgo={handleSelectAlgo}
             onChangeHyperparams={handleChangeHyperparams}
             onChangePerturbations={handleChangePerturbations}
+            onToggleCurriculum={() => {
+              setCurriculumEnabled((c) => {
+                const next = !c;
+                if (!next) {
+                  curriculumLevelRef.current = 0;
+                  setCurriculumLevel(0);
+                }
+                return next;
+              });
+            }}
             onChangeSpeed={setSpeed}
             onToggleManualMode={() => {
               setIsTraining(false);
@@ -574,10 +697,12 @@ export default function App() {
             }}
             onManualAction={handleManualAction}
             onStepEpisode={handleStepEpisode}
+            onRunBatchEpisodes={handleRunBatchEpisodes}
             onResetAgent={() =>
               rebuildSession(envId, algoId, hyperparams, perturbations, gridLayout)
             }
-            onResetGridLayout={handleResetGridLayout}
+            onSelectGridPreset={handleSelectGridPreset}
+            onChangeGridBrush={setGridBrush}
             onGridCellClick={handleGridCellClick}
             onSaveCheckpoint={handleSaveCheckpoint}
             saveFeedback={saveFeedback}
@@ -614,7 +739,20 @@ export default function App() {
             onDeleteCheckpoint={(id) =>
               setCheckpoints((prev) => prev.filter((cp) => cp.id !== id))
             }
+            onUpdateCheckpointMeta={(id, name, notes) =>
+              setCheckpoints((prev) =>
+                prev.map((cp) => (cp.id === id ? { ...cp, name, notes } : cp))
+              )
+            }
             onImportCheckpoint={(cp) => setCheckpoints((prev) => [cp, ...prev])}
+            onRestoreStarters={() => {
+              const starters = generateStarterCheckpoints();
+              setCheckpoints((prev) => {
+                const existingIds = new Set(prev.map((p) => p.id));
+                const toAdd = starters.filter((s) => !existingIds.has(s.id));
+                return [...toAdd, ...prev];
+              });
+            }}
           />
         )}
       </div>

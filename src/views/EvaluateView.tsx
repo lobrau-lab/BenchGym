@@ -1,14 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import {
-  Download,
-  Pause,
-  Play,
-  SkipBack,
-  SkipForward,
-} from 'lucide-react';
-import { RewardHistogram } from '../components/Charts';
+import { Download, Pause, Play, SkipBack, SkipForward } from 'lucide-react';
+import { DegradationCurveChart, RewardHistogram } from '../components/Charts';
 import { SimulationCanvas } from '../components/SimulationCanvas';
-import { ALGO_CATALOG, DEFAULT_GRID_LAYOUT, DEFAULT_HYPERPARAMS, ENV_CATALOG } from '../engine/environments';
+import {
+  ALGO_CATALOG,
+  DEFAULT_GRID_LAYOUT,
+  DEFAULT_HYPERPARAMS,
+  ENV_CATALOG,
+} from '../engine/environments';
 import { getStressConditions, runFullEvaluation } from '../engine/evaluator';
 import { downloadFile } from '../engine/storage';
 import {
@@ -44,8 +43,8 @@ export const EvaluateView: React.FC<EvaluateViewProps> = ({
   const [selectedEpIdx, setSelectedEpIdx] = useState(0);
   const [replayFrameIdx, setReplayFrameIdx] = useState(0);
   const [isReplaying, setIsReplaying] = useState(false);
+  const [replayRate, setReplayRate] = useState<0.5 | 1 | 2>(1);
 
-  // Build selectable list: live active agent + saved checkpoints + baselines for active env
   const selectableTargets = useMemo(() => {
     const list: Checkpoint[] = [activeLiveCheckpoint, ...checkpoints];
     const heuristicBaseline: Checkpoint = {
@@ -93,7 +92,6 @@ export const EvaluateView: React.FC<EvaluateViewProps> = ({
     setIsReplaying(false);
   };
 
-  // Auto-run initial evaluation once if no report exists yet
   useEffect(() => {
     if (!report && targetCheckpoint) {
       const initial = runFullEvaluation(targetCheckpoint, 20, 1000);
@@ -119,9 +117,9 @@ export const EvaluateView: React.FC<EvaluateViewProps> = ({
     return getStressConditions(report.envId).find((c) => c.id === activeCondition)?.perturbations;
   }, [report, activeCondition]);
 
-  // Playback timer for Replay Theatre
   useEffect(() => {
     if (!isReplaying || !selectedEpisode) return;
+    const delay = Math.round(46 / replayRate);
     const timer = window.setInterval(() => {
       setReplayFrameIdx((prev) => {
         if (prev >= selectedEpisode.frames.length - 1) {
@@ -130,16 +128,25 @@ export const EvaluateView: React.FC<EvaluateViewProps> = ({
         }
         return prev + 1;
       });
-    }, 45);
+    }, delay);
     return () => window.clearInterval(timer);
-  }, [isReplaying, selectedEpisode]);
+  }, [isReplaying, selectedEpisode, replayRate]);
 
   const handleExportCsv = () => {
     if (!report) return;
     const rows = [
-      ['condition', 'seed', 'total_reward', 'steps', 'solved'].join(','),
+      ['condition', 'seed', 'total_reward', 'steps', 'solved', 'outcome_category'].join(','),
       ...report.conditions.flatMap((c) =>
-        c.episodes.map((e) => [c.condition, e.seed, e.totalReward.toFixed(3), e.steps, e.solved].join(','))
+        c.episodes.map((e) =>
+          [
+            c.condition,
+            e.seed,
+            e.totalReward.toFixed(3),
+            e.steps,
+            e.solved,
+            `"${e.outcomeCategory}"`,
+          ].join(',')
+        )
       ),
     ];
     downloadFile(
@@ -161,6 +168,7 @@ export const EvaluateView: React.FC<EvaluateViewProps> = ({
           totalReward: e.totalReward,
           steps: e.steps,
           solved: e.solved,
+          outcomeCategory: e.outcomeCategory,
         })),
       })),
     };
@@ -178,7 +186,10 @@ export const EvaluateView: React.FC<EvaluateViewProps> = ({
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div className="flex flex-wrap items-end gap-4">
             <div className="min-w-[260px]">
-              <label htmlFor="eval-policy" className="block text-xs font-medium text-slate-600 mb-1.5">
+              <label
+                htmlFor="eval-policy"
+                className="block text-xs font-medium text-slate-600 mb-1.5"
+              >
                 Policy Under Evaluation
               </label>
               <select
@@ -237,7 +248,7 @@ export const EvaluateView: React.FC<EvaluateViewProps> = ({
               onClick={handleRunSuite}
               className="rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 transition-colors whitespace-nowrap"
             >
-              Run 4-Condition Suite
+              Run Stress &amp; CI Suite
             </button>
             <button
               type="button"
@@ -263,7 +274,7 @@ export const EvaluateView: React.FC<EvaluateViewProps> = ({
 
       {report && (
         <>
-          {/* Stress-Test Matrix Summary Table */}
+          {/* Stress-Test Matrix Summary Table with 95% CI & CVaR10 */}
           <section className="rounded-lg border border-slate-200 bg-white">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
               <div>
@@ -293,7 +304,8 @@ export const EvaluateView: React.FC<EvaluateViewProps> = ({
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-medium text-slate-500">
                     <th className="px-5 py-2.5">Condition</th>
-                    <th className="px-4 py-2.5 text-right">Mean ± Std</th>
+                    <th className="px-4 py-2.5 text-right">Mean ± 95% CI</th>
+                    <th className="px-4 py-2.5 text-right">CVaR 10%</th>
                     <th className="px-4 py-2.5 text-right">Median</th>
                     <th className="px-4 py-2.5 text-right">Min / Max</th>
                     <th className="px-4 py-2.5 text-right">Pass Rate</th>
@@ -329,7 +341,10 @@ export const EvaluateView: React.FC<EvaluateViewProps> = ({
                         </td>
                         <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-900">
                           {cond.meanReward.toFixed(1)}{' '}
-                          <span className="text-slate-400">± {cond.stdReward.toFixed(1)}</span>
+                          <span className="text-slate-400">± {cond.ci95.toFixed(1)}</span>
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700">
+                          {cond.cvar10.toFixed(1)}
                         </td>
                         <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700">
                           {cond.medianReward.toFixed(1)}
@@ -354,20 +369,79 @@ export const EvaluateView: React.FC<EvaluateViewProps> = ({
             </div>
           </section>
 
+          {/* Continuous Stress Degradation Curve + Failure Mode Breakdown */}
+          <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+            <div className="rounded-lg border border-slate-200 bg-white p-5 lg:col-span-7">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Continuous Stress Degradation Curve
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Mean return with 95% confidence band across 0% to 100% combined perturbation intensity
+                  </p>
+                </div>
+              </div>
+              <DegradationCurveChart
+                points={report.degradationCurve}
+                solvedThreshold={ENV_CATALOG[report.envId].solvedThreshold}
+              />
+            </div>
+
+            <div className="rounded-lg border border-slate-200 bg-white p-5 lg:col-span-5 space-y-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Outcome &amp; Failure Mode Breakdown
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Categorized terminal reasons under {activeConditionSummary?.label}
+                </p>
+              </div>
+              {activeConditionSummary && (
+                <div className="space-y-2.5 pt-1">
+                  {Object.entries(activeConditionSummary.outcomeCounts)
+                    .sort((a, b) => b[1] - a[1])
+                    .map(([category, count]) => {
+                      const pct = (count / activeConditionSummary.episodes.length) * 100;
+                      const isPositive =
+                        category.includes('Balanced') ||
+                        category.includes('Reached') ||
+                        category.includes('Soft') ||
+                        category.includes('Stabilized') ||
+                        category.includes('Converged');
+                      return (
+                        <div key={category} className="space-y-1">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-medium text-slate-800">{category}</span>
+                            <span className="font-mono tabular-nums text-slate-600">
+                              {count} ({pct.toFixed(0)}%)
+                            </span>
+                          </div>
+                          <div className="h-2 w-full overflow-hidden rounded-xs bg-slate-100">
+                            <div
+                              className={`h-full ${isPositive ? 'bg-emerald-600' : 'bg-slate-500'}`}
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
+            </div>
+          </section>
+
           {/* Lower Split: Histogram & Episode Inspector (Left) + Replay Theatre (Right) */}
           <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-            {/* Left 6 cols: Distribution + Episode Table */}
             <div className="rounded-lg border border-slate-200 bg-white lg:col-span-6 flex flex-col">
               <div className="border-b border-slate-200 p-5">
-                <div className="mb-3 flex items-center justify-between">
-                  <div>
-                    <h3 className="text-sm font-semibold text-slate-900">
-                      Return Distribution — {activeConditionSummary?.label}
-                    </h3>
-                    <p className="text-xs text-slate-500">
-                      Blue bars meet or exceed target threshold ({ENV_CATALOG[report.envId].solvedThreshold})
-                    </p>
-                  </div>
+                <div className="mb-3">
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Return Distribution — {activeConditionSummary?.label}
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Blue bars meet or exceed target threshold ({ENV_CATALOG[report.envId].solvedThreshold})
+                  </p>
                 </div>
                 {activeConditionSummary && (
                   <RewardHistogram
@@ -449,7 +523,7 @@ export const EvaluateView: React.FC<EvaluateViewProps> = ({
                                 ep.solved ? 'text-emerald-700' : 'text-red-600'
                               }`}
                             >
-                              {ep.solved ? 'Solved' : 'Failed'}
+                              {ep.outcomeCategory}
                             </td>
                           </tr>
                         );
@@ -480,6 +554,23 @@ export const EvaluateView: React.FC<EvaluateViewProps> = ({
                       <span>Select an episode row to inspect its rollout</span>
                     )}
                   </div>
+                </div>
+
+                <div className="flex items-center gap-1 rounded-md bg-slate-100 p-0.5">
+                  {([0.5, 1, 2] as const).map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      onClick={() => setReplayRate(r)}
+                      className={`rounded px-2 py-1 font-mono text-[11px] font-medium transition-colors ${
+                        replayRate === r
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {r}x
+                    </button>
+                  ))}
                 </div>
               </div>
 

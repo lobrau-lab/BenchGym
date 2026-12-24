@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { GridHeatmapCell } from '../engine/agents';
+import { MountainCarEnv } from '../engine/environments';
 import { EnvFrameState, EnvPerturbations } from '../engine/types';
 
 interface SimulationCanvasProps {
@@ -83,6 +84,10 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
       drawGridWorld(ctx, size.width, size.height, frame, gridHeatmap, showOverlay);
     } else if (frame.envId === 'lander') {
       drawLunarLander(ctx, size.width, size.height, frame, perturbations, showOverlay);
+    } else if (frame.envId === 'mountaincar') {
+      drawMountainCar(ctx, size.width, size.height, frame, perturbations, showOverlay);
+    } else if (frame.envId === 'pendulum') {
+      drawPendulum(ctx, size.width, size.height, frame, showOverlay);
     } else if (frame.envId === 'bandit') {
       drawBandit(ctx, size.width, size.height, frame, showOverlay);
     }
@@ -99,7 +104,7 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
 
     if (frame.envId === 'gridworld' && interactiveGrid && onGridCellClick && frame.grid) {
       const { rows, cols } = frame.grid;
-      const pad = 24;
+      const pad = 28;
       const boardSize = Math.min(size.width - pad * 2, size.height - pad * 2);
       const cell = boardSize / Math.max(rows, cols);
       const ox = (size.width - cell * cols) / 2;
@@ -128,7 +133,7 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
 
     if (frame.envId === 'gridworld' && frame.grid) {
       const { rows, cols } = frame.grid;
-      const pad = 24;
+      const pad = 28;
       const boardSize = Math.min(size.width - pad * 2, size.height - pad * 2);
       const cell = boardSize / Math.max(rows, cols);
       const ox = (size.width - cell * cols) / 2;
@@ -137,11 +142,7 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
       const r = Math.floor((my - oy) / cell);
       if (r >= 0 && r < rows && c >= 0 && c < cols) {
         const hm = gridHeatmap?.[`${r},${c}`];
-        setHoverInfo(
-          hm
-            ? `Cell (${r}, ${c}) · V = ${hm.value.toFixed(2)}`
-            : `Cell (${r}, ${c})`
-        );
+        setHoverInfo(hm ? `Cell (${r}, ${c}) · V = ${hm.value.toFixed(2)}` : `Cell (${r}, ${c})`);
         return;
       }
     } else if (frame.envId === 'cartpole') {
@@ -152,6 +153,19 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
       const lx = ((mx - size.width / 2) / (size.width * 0.42)).toFixed(2);
       const ly = Math.max(0, (size.height - 34 - my) / (size.height - 64)).toFixed(2);
       setHoverInfo(`Pos (${lx}, ${ly})`);
+      return;
+    } else if (frame.envId === 'mountaincar') {
+      const padX = 38;
+      const t = Math.max(0, Math.min(1, (mx - padX) / (size.width - padX * 2)));
+      const xPos = -1.2 + t * 1.8;
+      const h = MountainCarEnv.heightAt(xPos);
+      setHoverInfo(`x = ${xPos.toFixed(2)} · Elevation = ${h.toFixed(2)}`);
+      return;
+    } else if (frame.envId === 'pendulum') {
+      const dx = mx - size.width / 2;
+      const dy = my - size.height * 0.52;
+      const deg = (Math.atan2(dx, -dy) * 180) / Math.PI;
+      setHoverInfo(`Angle ${deg.toFixed(1)}°`);
       return;
     } else if (frame.envId === 'bandit') {
       const padX = 40;
@@ -247,6 +261,23 @@ const StateTelemetryText: React.FC<{ frame: EnvFrameState }> = ({ frame }) => {
       </span>
     );
   }
+  if (frame.envId === 'mountaincar') {
+    return (
+      <span>
+        Pos {(frame.carPos ?? -0.5).toFixed(3)} · Vel {(frame.carVel ?? 0).toFixed(4)} · Energy{' '}
+        {(frame.carEnergy ?? 0).toFixed(2)} · Goal x ≥ 0.50
+      </span>
+    );
+  }
+  if (frame.envId === 'pendulum') {
+    const deg = ((frame.pendAngle ?? Math.PI) * 180) / Math.PI;
+    return (
+      <span>
+        θ = {deg.toFixed(1)}° · ω = {(frame.pendOmega ?? 0).toFixed(2)} rad/s · Torque{' '}
+        {(frame.pendTorque ?? 0).toFixed(1)} N·m · Upright Streak {frame.uprightStreak ?? 0}
+      </span>
+    );
+  }
   return (
     <span>
       Last Arm {frame.lastAction >= 0 ? frame.lastAction + 1 : '—'} · Reward{' '}
@@ -270,7 +301,6 @@ function drawCartPole(
   const scale = (w * 0.36) / 2.4;
   const cx = w / 2 + x * scale;
 
-  // Track boundaries (-2.4 to +2.4)
   const leftBound = w / 2 - 2.4 * scale;
   const rightBound = w / 2 + 2.4 * scale;
 
@@ -281,7 +311,6 @@ function drawCartPole(
   ctx.lineTo(rightBound, trackY);
   ctx.stroke();
 
-  // Boundary stop posts
   ctx.strokeStyle = '#EF4444';
   ctx.lineWidth = 2;
   [leftBound, rightBound].forEach((bx) => {
@@ -291,7 +320,6 @@ function drawCartPole(
     ctx.stroke();
   });
 
-  // Center tick
   ctx.strokeStyle = '#475569';
   ctx.lineWidth = 1;
   ctx.beginPath();
@@ -299,7 +327,6 @@ function drawCartPole(
   ctx.lineTo(w / 2, trackY + 6);
   ctx.stroke();
 
-  // 12-degree safe envelope cone
   const poleLen = Math.min(132, h * 0.42);
   if (showOverlay) {
     const limitRad = (12 * Math.PI) / 180;
@@ -323,7 +350,6 @@ function drawCartPole(
     ctx.restore();
   }
 
-  // Wind indicator arrows if active
   if (pert && Math.abs(pert.windForce) > 0.05) {
     ctx.strokeStyle = 'rgba(245, 158, 11, 0.6)';
     ctx.lineWidth = 1.5;
@@ -341,7 +367,6 @@ function drawCartPole(
     }
   }
 
-  // Cart chassis
   const cartW = 58;
   const cartH = 26;
   ctx.fillStyle = '#1E293B';
@@ -352,7 +377,6 @@ function drawCartPole(
   ctx.fill();
   ctx.stroke();
 
-  // Force impulse arrow
   if (showOverlay && frame.step > 0) {
     const dir = frame.lastAction === 1 ? 1 : -1;
     const fxStart = cx + dir * (cartW / 2 + 4);
@@ -369,7 +393,6 @@ function drawCartPole(
     ctx.stroke();
   }
 
-  // Pole
   const pivotX = cx;
   const pivotY = trackY - cartH + 4;
   const tipX = pivotX + Math.sin(theta) * poleLen;
@@ -384,13 +407,11 @@ function drawCartPole(
   ctx.lineTo(tipX, tipY);
   ctx.stroke();
 
-  // Pivot joint
   ctx.fillStyle = '#3B82F6';
   ctx.beginPath();
   ctx.arc(pivotX, pivotY, 5, 0, Math.PI * 2);
   ctx.fill();
 
-  // Tip mass bob
   ctx.fillStyle = '#F8FAFC';
   ctx.beginPath();
   ctx.arc(tipX, tipY, 4.5, 0, Math.PI * 2);
@@ -468,7 +489,6 @@ function drawGridWorld(
         ctx.lineTo(x + m, y + cell - m);
         ctx.stroke();
       } else if (showOverlay && !isWall && heatmap && heatmap[key] && Math.abs(heatmap[key].value) > 0.05) {
-        // Policy direction arrow
         const dir = heatmap[key].bestAction;
         const cx = x + cell / 2;
         const cy = y + cell / 2;
@@ -482,13 +502,12 @@ function drawGridWorld(
         ctx.lineTo(cx + dx, cy + dy);
         ctx.stroke();
 
-        // Tiny arrowhead dot
         ctx.fillStyle = '#93C5FD';
         ctx.beginPath();
         ctx.arc(cx + dx, cy + dy, 2.2, 0, Math.PI * 2);
         ctx.fill();
       } else if (isStart) {
-        ctx.fillStyle = 'rgba(148, 163, 184, 0.5)';
+        ctx.fillStyle = 'rgba(148, 163, 184, 0.55)';
         ctx.font = `500 ${Math.max(9, Math.floor(cell * 0.28))}px "JetBrains Mono", monospace`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
@@ -497,7 +516,6 @@ function drawGridWorld(
     }
   }
 
-  // Recent path trail
   if (frame.pathHistory && frame.pathHistory.length > 1) {
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.65)';
     ctx.lineWidth = 2;
@@ -511,7 +529,6 @@ function drawGridWorld(
     ctx.stroke();
   }
 
-  // Agent marker
   const ar = frame.agentRow ?? start[0];
   const ac = frame.agentCol ?? start[1];
   const ax = ox + ac * cell + cell / 2;
@@ -546,7 +563,6 @@ function drawLunarLander(
   const toScreenX = (worldX: number) => w / 2 + worldX * (w * 0.42);
   const toScreenY = (worldY: number) => groundY - worldY * usableH;
 
-  // Terrain silhouette
   const padLeft = toScreenX(padX - padWidth / 2);
   const padRight = toScreenX(padX + padWidth / 2);
 
@@ -563,7 +579,6 @@ function drawLunarLander(
   ctx.closePath();
   ctx.fill();
 
-  // Illuminated landing pad
   ctx.strokeStyle = frame.landed ? '#22C55E' : '#38BDF8';
   ctx.lineWidth = 3;
   ctx.beginPath();
@@ -571,7 +586,6 @@ function drawLunarLander(
   ctx.lineTo(padRight, groundY);
   ctx.stroke();
 
-  // Pad boundary beacons
   [padLeft, padRight].forEach((bx) => {
     ctx.strokeStyle = '#94A3B8';
     ctx.lineWidth = 1.5;
@@ -588,7 +602,6 @@ function drawLunarLander(
   const sx = toScreenX(lx);
   const sy = toScreenY(ly);
 
-  // Altitude & pad guidance line
   if (showOverlay) {
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.25)';
     ctx.setLineDash([4, 4]);
@@ -599,7 +612,6 @@ function drawLunarLander(
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Velocity vector
     const vx = frame.landerVx ?? 0;
     const vy = frame.landerVy ?? 0;
     ctx.strokeStyle = '#F59E0B';
@@ -610,7 +622,6 @@ function drawLunarLander(
     ctx.stroke();
   }
 
-  // Wind indicator
   if (pert && Math.abs(pert.windForce) > 0.05) {
     ctx.fillStyle = 'rgba(245, 158, 11, 0.75)';
     ctx.font = '11px "JetBrains Mono", monospace';
@@ -622,12 +633,10 @@ function drawLunarLander(
     );
   }
 
-  // Draw spacecraft module
   ctx.save();
   ctx.translate(sx, sy);
   ctx.rotate(angle);
 
-  // Main thruster plume
   if (frame.thrustMain) {
     ctx.fillStyle = '#F59E0B';
     ctx.beginPath();
@@ -646,7 +655,6 @@ function drawLunarLander(
     ctx.fill();
   }
 
-  // Side RCS jets
   if (frame.thrustLeft) {
     ctx.fillStyle = '#38BDF8';
     ctx.beginPath();
@@ -666,7 +674,6 @@ function drawLunarLander(
     ctx.fill();
   }
 
-  // Landing legs
   ctx.strokeStyle = '#94A3B8';
   ctx.lineWidth = 2;
   ctx.beginPath();
@@ -676,7 +683,6 @@ function drawLunarLander(
   ctx.lineTo(14, 15);
   ctx.stroke();
 
-  // Body capsule
   ctx.fillStyle = frame.crashed ? '#DC2626' : frame.landed ? '#16A34A' : '#E2E8F0';
   ctx.strokeStyle = '#0F172A';
   ctx.lineWidth = 1.5;
@@ -691,11 +697,249 @@ function drawLunarLander(
   ctx.fill();
   ctx.stroke();
 
-  // Viewport window
   ctx.fillStyle = '#2563EB';
   ctx.fillRect(-4, -7, 8, 4);
 
   ctx.restore();
+}
+
+function drawMountainCar(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  frame: EnvFrameState,
+  pert: EnvPerturbations | undefined,
+  showOverlay: boolean
+) {
+  const padX = 38;
+  const padTop = 44;
+  const padBot = 42;
+  const plotW = w - padX * 2;
+  const plotH = h - padTop - padBot;
+
+  const toX = (pos: number) => padX + ((pos + 1.2) / 1.8) * plotW;
+  const toY = (pos: number) => padTop + plotH - MountainCarEnv.heightAt(pos) * plotH * 0.88;
+
+  // Valley terrain fill
+  ctx.fillStyle = '#151E2E';
+  ctx.beginPath();
+  ctx.moveTo(padX, h - padBot + 10);
+  for (let i = 0; i <= 90; i++) {
+    const pos = -1.2 + (i / 90) * 1.8;
+    ctx.lineTo(toX(pos), toY(pos));
+  }
+  ctx.lineTo(w - padX, h - padBot + 10);
+  ctx.closePath();
+  ctx.fill();
+
+  // Terrain ridge line
+  ctx.strokeStyle = '#64748B';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let i = 0; i <= 90; i++) {
+    const pos = -1.2 + (i / 90) * 1.8;
+    if (i === 0) ctx.moveTo(toX(pos), toY(pos));
+    else ctx.lineTo(toX(pos), toY(pos));
+  }
+  ctx.stroke();
+
+  // Goal summit flag at x = 0.5
+  const gx = toX(0.5);
+  const gy = toY(0.5);
+  ctx.strokeStyle = '#4ADE80';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(gx, gy);
+  ctx.lineTo(gx, gy - 28);
+  ctx.stroke();
+  ctx.fillStyle = '#22C55E';
+  ctx.beginPath();
+  ctx.moveTo(gx, gy - 28);
+  ctx.lineTo(gx + 16, gy - 22);
+  ctx.lineTo(gx, gy - 16);
+  ctx.closePath();
+  ctx.fill();
+
+  // Motion trail
+  if (showOverlay && frame.carTrail && frame.carTrail.length > 1) {
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.5)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    frame.carTrail.forEach((p, idx) => {
+      const tx = toX(p);
+      const ty = toY(p) - 6;
+      if (idx === 0) ctx.moveTo(tx, ty);
+      else ctx.lineTo(tx, ty);
+    });
+    ctx.stroke();
+  }
+
+  // Car body aligned to local slope
+  const pos = frame.carPos ?? -0.5;
+  const vel = frame.carVel ?? 0;
+  const cx = toX(pos);
+  const cy = toY(pos);
+  const dyDx = 3 * 0.45 * Math.cos(3 * pos);
+  const slopeAngle = Math.atan(-dyDx * (plotH / plotW) * 1.4);
+
+  ctx.save();
+  ctx.translate(cx, cy - 8);
+  ctx.rotate(slopeAngle);
+
+  // Chassis
+  ctx.fillStyle = pos >= 0.5 ? '#16A34A' : '#2563EB';
+  ctx.strokeStyle = '#E2E8F0';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.roundRect(-16, -9, 32, 13, 3);
+  ctx.fill();
+  ctx.stroke();
+
+  // Wheels
+  ctx.fillStyle = '#0F172A';
+  ctx.strokeStyle = '#94A3B8';
+  [-9, 9].forEach((wx) => {
+    ctx.beginPath();
+    ctx.arc(wx, 5, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  });
+
+  // Action force indicator
+  if (showOverlay && frame.lastAction !== 1) {
+    const dir = frame.lastAction === 2 ? 1 : -1;
+    ctx.strokeStyle = '#F59E0B';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(dir * 18, -2);
+    ctx.lineTo(dir * 32, -2);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+
+  // Velocity vector & energy bar overlay
+  if (showOverlay) {
+    ctx.strokeStyle = '#38BDF8';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - 22);
+    ctx.lineTo(cx + vel * 650, cy - 22);
+    ctx.stroke();
+
+    // Mechanical energy bar top-right
+    const energyPct = Math.max(0, Math.min(1, ((frame.carEnergy ?? 0.2) - 0.1) / 1.1));
+    const barW = 92;
+    const bx = w - padX - barW;
+    const by = 40;
+    ctx.fillStyle = '#1E293B';
+    ctx.fillRect(bx, by, barW, 6);
+    ctx.fillStyle = energyPct > 0.78 ? '#22C55E' : '#38BDF8';
+    ctx.fillRect(bx, by, barW * energyPct, 6);
+    ctx.fillStyle = '#94A3B8';
+    ctx.font = '10px "JetBrains Mono", monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText('MECH ENERGY', bx + barW, by - 4);
+  }
+
+  if (pert && pert.rewardShaping === false) {
+    ctx.fillStyle = '#F59E0B';
+    ctx.font = '10px "JetBrains Mono", monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText('SPARSE REWARD MODE (-1/STEP)', padX, 50);
+  }
+}
+
+function drawPendulum(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  frame: EnvFrameState,
+  showOverlay: boolean
+) {
+  const cx = w / 2;
+  const cy = h * 0.52;
+  const armLen = Math.min(w, h) * 0.34;
+  const angle = frame.pendAngle ?? Math.PI;
+  const torque = frame.pendTorque ?? 0;
+
+  // Calibrated protractor ring
+  ctx.strokeStyle = '#334155';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.arc(cx, cy, armLen + 14, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Degree ticks
+  for (let deg = 0; deg < 360; deg += 30) {
+    const rad = (deg * Math.PI) / 180;
+    const inner = armLen + 9;
+    const outer = armLen + (deg % 90 === 0 ? 18 : 14);
+    ctx.strokeStyle = deg === 0 ? '#22C55E' : '#475569';
+    ctx.lineWidth = deg === 0 ? 2 : 1;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.sin(rad) * inner, cy - Math.cos(rad) * inner);
+    ctx.lineTo(cx + Math.sin(rad) * outer, cy - Math.cos(rad) * outer);
+    ctx.stroke();
+  }
+
+  // Upright target zone arc (±18 deg)
+  if (showOverlay) {
+    const tol = 0.32;
+    ctx.fillStyle =
+      Math.abs(angle) < tol ? 'rgba(34, 197, 94, 0.18)' : 'rgba(34, 197, 94, 0.07)';
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.arc(cx, cy, armLen + 14, -Math.PI / 2 - tol, -Math.PI / 2 + tol);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Torque thrust arc around hub
+  if (showOverlay && Math.abs(torque) > 0.1) {
+    const dir = Math.sign(torque);
+    const arcSpan = Math.min(1.3, Math.abs(torque) * 0.45);
+    ctx.strokeStyle = dir > 0 ? '#F59E0B' : '#38BDF8';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    if (dir > 0) {
+      ctx.arc(cx, cy, 26, -Math.PI / 2, -Math.PI / 2 + arcSpan);
+    } else {
+      ctx.arc(cx, cy, 26, -Math.PI / 2 - arcSpan, -Math.PI / 2);
+    }
+    ctx.stroke();
+  }
+
+  // Pendulum arm (angle=0 is straight up)
+  const bobX = cx + Math.sin(angle) * armLen;
+  const bobY = cy - Math.cos(angle) * armLen;
+
+  const isUpright = Math.abs(angle) < 0.32;
+  ctx.strokeStyle = isUpright ? '#4ADE80' : '#E2E8F0';
+  ctx.lineWidth = 7;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(bobX, bobY);
+  ctx.stroke();
+
+  // Weighted bob
+  ctx.fillStyle = isUpright ? '#22C55E' : '#3B82F6';
+  ctx.strokeStyle = '#FFFFFF';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(bobX, bobY, 10, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Motor hub
+  ctx.fillStyle = '#1E293B';
+  ctx.strokeStyle = '#94A3B8';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 9, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
 }
 
 function drawBandit(
@@ -718,7 +962,6 @@ function drawBandit(
   const plotH = h - padTop - padBottom;
   const colW = plotW / 8;
 
-  // Baseline axis
   ctx.strokeStyle = '#334155';
   ctx.lineWidth = 1;
   ctx.beginPath();
@@ -726,7 +969,6 @@ function drawBandit(
   ctx.lineTo(w - padX, padTop + plotH);
   ctx.stroke();
 
-  // Y grid labels (0.0, 0.5, 1.0)
   ctx.fillStyle = '#64748B';
   ctx.font = '10px "JetBrains Mono", monospace';
   ctx.textAlign = 'right';
@@ -747,11 +989,9 @@ function drawBandit(
     const isLast = frame.lastAction === i;
     const isOpt = i === opt;
 
-    // Empirical mean bar
     ctx.fillStyle = isLast ? '#38BDF8' : isOpt && showOverlay ? '#2563EB' : '#334155';
     ctx.fillRect(cx - barW / 2, padTop + plotH - estH, barW, estH);
 
-    // UCB upper bound whisker
     if (showOverlay && pulls[i] > 0) {
       const ucbY = padTop + plotH - Math.min(1.18, ucbs[i]) * plotH * 0.85;
       const estY = padTop + plotH - estH;
@@ -765,7 +1005,6 @@ function drawBandit(
       ctx.stroke();
     }
 
-    // True latent mean marker (when overlay enabled)
     if (showOverlay) {
       const trueY = padTop + plotH - Math.min(1.1, means[i]) * plotH * 0.85;
       ctx.strokeStyle = isOpt ? '#4ADE80' : '#F59E0B';
@@ -776,7 +1015,6 @@ function drawBandit(
       ctx.stroke();
     }
 
-    // Arm label & pull count
     ctx.fillStyle = isLast ? '#F8FAFC' : '#94A3B8';
     ctx.font = '11px "JetBrains Mono", monospace';
     ctx.textAlign = 'center';
